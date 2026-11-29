@@ -15,7 +15,8 @@ Run on paqman. Data (Spotify pages, matches, file map) lives in `~/.local/share/
 (`$CARDPUTER_MUSIC_DATA`), the MP3s in `~/Music/wolfpack`. Neither is in this repo.
 
 1. Save each playlist's embed page as `spotify/<id>.html` in the data folder
-   (`curl -sL -A Mozilla/5.0 https://open.spotify.com/embed/playlist/<id>`). The playlist's name is the kid's name.
+   (`curl -sL -A Mozilla/5.0 https://open.spotify.com/embed/playlist/<id>`). The playlist's name is the kid's name. When it isn't (it must match the kid's Navidrome login, which the Cardputer looks for),
+   map the id to the login in `names.json` in the data folder: `{"<playlist id>": "Juju"}`.
 2. `uv run --with ytmusicapi python -I resolve.py`: one YouTube Music match per song, scored on title,
    artist, length and explicit flag. Read the weak ones and add corrections to `FIX` in `rip.py`.
 3. `uv run --with "yt-dlp[default]" --with yt-dlp-ejs --with mutagen python -I rip.py`: rips through

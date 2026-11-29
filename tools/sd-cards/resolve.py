@@ -14,6 +14,9 @@ def norm(s):
     return re.sub(r"[^a-z0-9а-я ]+", " ", s).split()
 old = json.loads((sp / "playlists.json").read_text()) if (sp / "playlists.json").exists() else {"lists": {}, "songs": {}}
 lists, songs = {}, {}
+# names.json (optional): {"<playlist id>": "<Kid>"} when the Spotify name is not the kid's Navidrome login
+# (the Cardputer mirrors the playlist named after its login).
+names = json.loads((sp / "names.json").read_text()) if (sp / "names.json").exists() else {}
 for f in sorted((sp / "spotify").glob("*.html")):
     d = json.loads(re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', f.read_text(), re.S).group(1))
     e = d["props"]["pageProps"]["state"]["data"]["entity"]
@@ -21,9 +24,10 @@ for f in sorted((sp / "spotify").glob("*.html")):
     for t in e["trackList"]:
         k = t["uri"]; keys.append(k)
         songs[k] = {"artists": t["subtitle"], "title": t["title"], "ms": t["duration"], "explicit": t["isExplicit"]}
-    extra = [k for k in old["lists"].get(e["name"], []) if not k.startswith("spotify:")]
+    name = names.get(f.stem, e["name"])
+    extra = [k for k in old["lists"].get(name, []) if not k.startswith("spotify:")]
     for k in extra: songs[k] = old["songs"][k]
-    lists[e["name"]] = keys + extra
+    lists[name] = keys + extra
 (sp / "playlists.json").write_text(json.dumps({"lists": lists, "songs": songs}, ensure_ascii=False, indent=1))
 yt = YTMusic()
 out = json.loads((sp / "matches.json").read_text()) if (sp / "matches.json").exists() else {}
