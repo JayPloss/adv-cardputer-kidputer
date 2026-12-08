@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -340,6 +341,76 @@ def events_for(agenda, user, date):
     return sorted(events, key=lambda e: (e["time"] == "", e["time"]))
 
 
+# ---------------------------------------------------------------- the kids' own calendars (Ben hub)
+# The dates the Ben app's Kids tab shows: the hub's GET /api/calendar/view, the "kids" layer, one owner per
+# kid (Radicale jay/julien -> "Julien", jay/albert -> "Albert"). Titles are the parent's own words, said as
+# written in both languages. The hub's address is in the config (this repo is public).
+
+MAX_EVENTS = 8      # a brief stays under MAX_BRIEF_BYTES with this many full-length titles
+MAX_TITLE = 60
+
+
+def fetch_calendar(source, date, attempts=3, wait_s=20):
+    """The hub's calendar view for one day, from a URL (the hub) or a saved file (tests, dry runs)."""
+    if not re.match(r"https?://", source):
+        return json.loads(Path(source).read_text(encoding="utf-8"))
+    query = urllib.parse.urlencode({"from": date.isoformat(), "to": date.isoformat()})
+    url = f"{source.rstrip('/')}/api/calendar/view?{query}"
+    last = None
+    for attempt in range(attempts):
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "kidputer-morning"})
+            with urllib.request.urlopen(request, timeout=60) as response:
+                view = json.load(response)
+            if not isinstance(view.get("entries"), list):
+                raise ValueError("calendar view without entries")
+            calendars = (view.get("sources") or {}).get("calendars") or {}
+            if calendars.get("ok") is False:
+                print(f"calendar: the hub serves its last good copy ({calendars.get('error')})", file=sys.stderr, flush=True)
+            return view
+        except (urllib.error.URLError, ValueError, OSError) as error:
+            last = error
+            if attempt + 1 < attempts:
+                time.sleep(wait_s)
+    raise urllib.error.URLError(f"calendar view unreachable after {attempts} tries: {last}")
+
+
+def kid_title(title, names):
+    """The title without the kid's own name in front ("Julien: test", "Albert - show"), as the Kids tab shows it."""
+    names = [n for n in names if n]
+    title = clean(title)
+    if names:
+        pattern = "|".join(re.escape(n) for n in names)
+        cut = re.sub(rf"^(?:{pattern})\s*[:\-–—]\s*", "", title, flags=re.IGNORECASE).strip()
+        title = cut or title
+    title = title[:1].upper() + title[1:]
+    if len(title) > MAX_TITLE:
+        title = title[:MAX_TITLE - 1].rstrip() + "…"
+    return title
+
+
+def calendar_events(view, owner, date, names=()):
+    """One kid's entries on date: timed ones at their start time (on their first day), all-day ones without."""
+    day = date.isoformat()
+    events, seen = [], set()
+    for entry in view.get("entries", []):
+        if entry.get("layer") != "kids" or entry.get("owner") != owner:
+            continue
+        dates = entry.get("dates") or [entry.get("startDate")]
+        if day not in dates:
+            continue
+        start = entry.get("start") or ""
+        time = start[11:16] if not entry.get("allDay") and start[:10] == day else ""
+        if time and not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", time):
+            time = ""
+        title = kid_title(entry.get("title") or "", [owner, *names])
+        if not title or (time, title) in seen:
+            continue
+        seen.add((time, title))
+        events.append({"time": time, "fr": title, "en": title})
+    return sorted(events, key=lambda e: (e["time"] == "", e["time"]))
+
+
 # ---------------------------------------------------------------- the text
 
 FR_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"]
@@ -480,6 +551,10 @@ def compose(kid, date, w, events, lang, tiers, event_limit=None):
         wind = wind_class(w["wind"])
         if wind >= 2:
             s.append("It's very windy." if wind == 3 else "It's windy.")
+    # The kid's own day comes early, right after the date and this morning's weather (the calendar's tests and
+    # school days, 2026-12-07); with nothing on it, "nothing special" stays near the end.
+    if events:
+        s.append(event_text(events, lang, event_limit))
     if "wind" in tiers:
         if w["wind"] < 5:
             s.append("Il n'y a presque pas de vent." if fr else "There's almost no wind.")
@@ -515,7 +590,8 @@ def compose(kid, date, w, events, lang, tiers, event_limit=None):
                  else f"There will be {N(hours)} hours and {N(minutes)} minutes of daylight.")
     if "moon" in tiers:
         s.append(moon_sentence(date, lang))
-    s.append(event_text(events, lang, event_limit))
+    if not events:
+        s.append(event_text(events, lang, event_limit))
     if "season" in tiers:
         s.append(season_sentence(date, lang))
     if "tomorrow" in tiers:
@@ -592,7 +668,9 @@ def build_brief(kid, date, w, events, work, out_dir):
         check_descriptive(weather, lang)
         brief[lang] = {"weather": weather, "speech": result["speech"], "audio_s": round(result["seconds"])}
         report[lang] = result
-    brief["events"] = events
+    # A title said the same in both languages (the kids' calendars) is stored once: the device shows the other
+    # language's text when one is empty (main.cpp agendaLines), and the brief stays under 4 KB.
+    brief["events"] = [{"time": e["time"], "fr": e["fr"], "en": "" if e["en"] == e["fr"] else e["en"]} for e in events]
     size = len(json.dumps({**brief, "version": "00000000"}, ensure_ascii=False, separators=(",", ":")).encode())
     if size > MAX_BRIEF_BYTES:
         raise ValueError(f"{kid['user']}: brief is {size} bytes, over {MAX_BRIEF_BYTES}")
@@ -630,6 +708,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
     parser.add_argument("--agenda", default=str(DEFAULT_AGENDA))
+    parser.add_argument("--calendar", help="the hub's URL or a saved /api/calendar/view answer (default: calendar_url in the config)")
     parser.add_argument("--date", help="YYYY-MM-DD (default: tomorrow, Eastern)")
     parser.add_argument("--only", help="comma-separated device users")
     parser.add_argument("--dry-run", action="store_true", help="build into --out, upload nothing")
@@ -643,7 +722,18 @@ def main(argv=None):
         wanted = set(args.only.split(","))
         kids = [k for k in kids if k["user"] in wanted]
     agenda = load_agenda(args.agenda)
-    base = os.environ.get("SUPACHAT_URL", "https://supachat.net").rstrip("/")
+    calendar_source = args.calendar or config.get("calendar_url")
+    calendar_view, calendar_error = None, None
+    if any(k.get("calendar") for k in kids):
+        if not calendar_source:
+            sys.exit("a kid has a calendar but neither --calendar nor calendar_url in the config is set")
+        try:
+            calendar_view = fetch_calendar(calendar_source, date)
+        except (urllib.error.URLError, ValueError, OSError) as error:
+            # No brief beats one saying "nothing on the agenda" on a test day: the devices keep yesterday's.
+            calendar_error = error
+            print(f"calendar: {error}", file=sys.stderr, flush=True)
+    base =os.environ.get("SUPACHAT_URL", "https://supachat.net").rstrip("/")
     token = os.environ.get("SUPACHAT_HUB_TOKEN", "")
     if not args.dry_run and not token:
         sys.exit("SUPACHAT_HUB_TOKEN is not set (use --dry-run to build without uploading)")
@@ -661,6 +751,15 @@ def main(argv=None):
                 weather_cache[where] = summarize(fetch_weather(*where, date), date)
             w = weather_cache[where]
             events = events_for(agenda, kid["user"], date)
+            if kid.get("calendar"):
+                if calendar_view is None:
+                    raise ValueError(f"calendar unreadable, no brief built ({calendar_error})")
+                events = sorted(events + calendar_events(calendar_view, kid["calendar"], date,
+                                                         [kid.get("name"), kid.get("user"), kid.get("nickname")]),
+                                key=lambda e: (e["time"] == "", e["time"]))
+            if len(events) > MAX_EVENTS:
+                print(f"{kid['user']}: {len(events)} events, the first {MAX_EVENTS} kept", file=sys.stderr, flush=True)
+                events = events[:MAX_EVENTS]
             out_dir = out_root / kid["user"]
             with tempfile.TemporaryDirectory(prefix="kidputer-morning-wav-") as work:
                 brief, report = build_brief(kid, date, w, events, work, out_dir)

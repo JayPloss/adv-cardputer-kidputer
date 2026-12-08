@@ -49,6 +49,10 @@ inline int pickBrief(const std::vector<std::string> &dates, const char *today) {
   return best;
 }
 
+// Which language's text an event shows in: the screen's, unless it is empty. The generator stores a title
+// written once (a kid's own calendar: "Test de dictée") in "fr" only, with "en" empty (v0.69).
+inline int eventLanguage(const char *wanted, int language) { return wanted && *wanted ? language : 1 - language; }
+
 // A brief is kept three days.
 inline bool expired(const char *date, const char *today, int keepDays = 3) {
   if (!date || !today || strlen(date) != 10 || strlen(today) != 10) return false;

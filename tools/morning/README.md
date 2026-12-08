@@ -5,7 +5,9 @@ Cardputer fetches it (contract: `docs/morning-overview.md`). Per kid and date:
 
 - weather from Open-Meteo for the kid's town (only the coordinates are sent): morning temperature,
   feels-like, wind, rain/snow amounts, afternoon high, evening, sunrise/sunset, tomorrow morning;
-- events from `~/.config/kidputer/agenda.json`, if it exists;
+- events: the kid's own dates from the Ben hub's calendar view (the Ben app's Kids tab), for kids with a
+  `calendar` in the config, plus `~/.config/kidputer/agenda.json` if it exists. The hub unreadable after three
+  tries: that kid gets no brief that night (the device keeps the last one) rather than "nothing on the agenda";
 - the text in French and English: greeting with the first name, the date, the weather, the events (or
   "nothing special on the agenda"), a closing. It describes the day and never says what to wear or
   bring; the script refuses its own text if it does (`check_descriptive`);
@@ -19,7 +21,10 @@ Python 3 standard library only, plus `piper` (`~/.local/bin/piper`), voices in
 ## Config
 
 `~/.config/kidputer/morning.json` (copy `morning.example.json`): per kid the SupaChat device user, the
-first name for the greeting and the town's coordinates.
+first name for the greeting and the town's coordinates; optionally `calendar`, the kid's owner name in the
+hub's calendar view (`Julien`, `Albert`), and `nickname`, another name to strip from the front of titles.
+`calendar_url` is the Ben hub's tailnet address (kept out of this public repo). `--calendar <url or file>`
+overrides it; a file is a saved `/api/calendar/view` answer, for dry runs.
 
 `~/.config/kidputer/agenda.json` (optional):
 

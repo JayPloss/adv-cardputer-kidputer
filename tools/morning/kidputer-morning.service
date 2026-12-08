@@ -1,5 +1,5 @@
 [Unit]
-Description=Kidputer morning briefs for tomorrow (weather + agenda, Piper voice) uploaded to SupaChat
+Description=Kidputer morning briefs for tomorrow (weather + the kids' calendars, Piper voice) uploaded to SupaChat
 Documentation=file://%h/Work/adv-cardputer-kidputer/tools/morning/README.md
 Wants=network-online.target
 After=network-online.target

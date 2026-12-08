@@ -90,6 +90,7 @@ cached brief shows its own date.
 
 ```
 paqman (tools/morning/morning-brief.py, nightly)            supachat.net (server/)                 Cardputer
+  Ben hub /api/calendar/view (tailnet): the kid's dates
   weather (Open-Meteo) + events  -> text fr/en          PUT /api/hub/morning/:user/:date         GET /api/device/morning
   Piper -> MP3 22.05 kHz mono 40 kb/s                   PUT .../:date/:lang.mp3                  GET /api/device/morning/:date
                                                          (admin key)                              GET /api/device/morning/:date/:lang.mp3
@@ -111,11 +112,30 @@ for today and tomorrow (Eastern). The device fetches what it lacks while on Wi-F
 
 ### Where each part runs (places.md)
 
-- The generator runs on paqman, which travels with Jay; it needs the internet only. When paqman is off for a night,
+- The generator runs on paqman, which travels with Jay; it needs the internet and the tailnet (the Ben hub on
+  clawlmond). When paqman is off for a night,
   devices keep yesterday's brief (shown under its own date). A steadier home is ori-san; that move is Jay's call.
 - The briefs live on supachat.net, which every device reaches from Grimmauld Place and Chez Josée.
 - The device plays and shows them anywhere, offline.
 
-### Open for Jay
+### Events: the kids' own calendars (v0.69)
 
-- Event sources: none decided (project 258). The generator reads `~/.config/kidputer/agenda.json` until then.
+Jay, 2026-12-07: the dates in the Ben app's Kids tab are what the morning brief says. The generator reads the Ben
+hub's `GET /api/calendar/view?from=<date>&to=<date>` (the same JSON the Kids tab draws) over the tailnet, and keeps
+the `kids` layer entries whose owner is the kid's (`calendar` in `morning.json`: Julien, Albert; Radicale
+`jay/julien`, `jay/albert`). Each title is said as written, the kid's name in front removed as the Kids tab does
+("Julien: test" -> "Test"); timed entries say their start time on their first day; an all-day run
+(a holiday week) is said on each of its days. With events, they come right after the date and
+this morning's weather; with none, "nothing special on the agenda" stays near the end. `agenda.json` entries are
+added to them. At most 8 events, 60 characters a title; a title written once is stored in `fr` only, `en` empty,
+and the device shows it in either language (`morning::eventLanguage`).
+
+When the hub can't be read (three tries, 20 s apart), that kid gets no new brief: the device keeps showing the last
+one under its own date, rather than a brief that says nothing is on a test day. The brief is built at 20:30 for the
+next day, so a date added later that evening is in the day after's brief only.
+
+Kids with no `calendar` (Emmanuelle, Naomie, Andrew) keep `agenda.json` only.
+
+With the text on the card and no sound (none uploaded, or a card copied by hand), MORNING shows the text at once
+and says `SOUND NEEDS A WI-FI SYNC` / `SON: IL FAUT UNE SYNCHRO WI-FI` (v0.69; runtime emulator
+`morning-nosound`).

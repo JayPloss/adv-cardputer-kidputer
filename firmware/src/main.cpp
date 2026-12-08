@@ -88,7 +88,7 @@ const char *failureText(const char *english) {
   if (frenchUi) for (const auto &pair : kFrench) if (!strcmp(english, pair[0])) return pair[1];
   return english;
 }
-constexpr char kFirmwareVersion[] = "v0.68";
+constexpr char kFirmwareVersion[] = "v0.69";
 // The author of the device's own notes to its owner: no account has this id.
 constexpr char kNoticeAuthor[] = "kidputer";
 // Lyrics show only when asked for: L (lyrics) in English, P (paroles) in French, turns them on and off; remembered.
@@ -5365,7 +5365,8 @@ void startMorningAudio() {
   morningAudioNote = "";
   if (!morningBrief.loaded) { morningAudioNote = uiText("NO REPORT YET: NEEDS WI-FI", "PAS ENCORE DE BULLETIN: WI-FI"); return; }
   morningAudioFile = morningAudioPath(morningBrief.date, morningLanguageCode());
-  if (!sdReady || !SD.exists(morningAudioFile)) { morningAudioNote = uiText("NO SOUND ON THE CARD", "PAS DE SON SUR LA CARTE"); return; }
+  // The text shows anyway; its sound comes with the next Wi-Fi sync (v0.69).
+  if (!sdReady || !SD.exists(morningAudioFile)) { morningAudioNote = uiText("SOUND NEEDS A WI-FI SYNC", "SON: IL FAUT UNE SYNCHRO WI-FI"); return; }
   if (alarmSong != AlarmSong::None) stopAlarmSong();
   if (media::active()) stopMediaNow();
   os::setMediaOwner(os::Owner::Music); playingOwner = os::Owner::Music;
@@ -5459,7 +5460,7 @@ void agendaLines(std::vector<String> &lines, std::vector<uint16_t> &colours) {
   if (morningBrief.loaded && morningBrief.weather[language].length()) wrapInto(morningBrief.weather[language], TFT_CYAN, lines, colours);
   if (morningBrief.loaded)
     for (const MorningEvent &event : morningBrief.events) {
-      const String &text = event.text[language].length() ? event.text[language] : event.text[1 - language];
+      const String &text = event.text[morning::eventLanguage(event.text[language].c_str(), language)];
       wrapInto(event.time.length() ? event.time + " " + text : text, TFT_WHITE, lines, colours);
     }
   struct tm now{};

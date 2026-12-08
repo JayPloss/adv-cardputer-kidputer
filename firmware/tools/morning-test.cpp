@@ -41,6 +41,10 @@ int main() {
   assert(expired("2026-11-21", "2026-11-24") && !expired("2026-11-22", "2026-11-24"));
   assert(expired("2026-12-29", "2027-01-01") && !expired("2026-12-31", "2027-01-01"));
 
+  // An event written once (a kid's calendar title, "en" empty) shows in the other language; both kept otherwise.
+  assert(eventLanguage("Swimming", 1) == 1 && eventLanguage("", 1) == 0 && eventLanguage(nullptr, 0) == 1);
+  assert(eventLanguage("Natation", 0) == 0);
+
   // Wrapping at 19 characters, by character not byte, at spaces.
   std::vector<std::string> wrapped = lines("Il fait moins huit, il vente et il neige. Été éàç.", 19);
   assert(wrapped.size() == 3);

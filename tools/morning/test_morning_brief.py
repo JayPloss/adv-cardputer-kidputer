@@ -7,6 +7,8 @@ sys.dont_write_bytecode = True
 import datetime as dt
 import importlib.util
 import itertools
+import json
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -105,6 +107,72 @@ class Agenda(unittest.TestCase):
         self.assertEqual(mb.events_for(agenda, "juju", DATE), [])
         with self.assertRaises(ValueError):
             mb.events_for({"albie": [{"date": "2026-11-25", "time": "8:15", "fr": "x", "en": "x"}]}, "albie", DATE)
+
+
+def entry(owner, title, start_date, end_date=None, start=None, end=None, layer="kids"):
+    """An entry shaped like the Ben hub's /api/calendar/view (planner.mjs buildView). Test titles only."""
+    end_date = end_date or start_date
+    dates, day = [], dt.date.fromisoformat(start_date)
+    while day <= dt.date.fromisoformat(end_date):
+        dates.append(day.isoformat())
+        day += dt.timedelta(days=1)
+    return {"layer": layer, "owner": owner, "title": title, "allDay": start is None, "start": start, "end": end,
+            "startDate": start_date, "endDate": end_date, "dates": dates}
+
+
+class Calendar(unittest.TestCase):
+    VIEW = {"entries": [
+        entry("Kid", "Kid: test de maths", "2026-11-25"),
+        entry("Kid", "Kid - Spectacle", "2026-11-25", start="2026-11-25T18:30", end="2026-11-25T20:00"),
+        entry("Kid", "kiddo — journée pédagogique", "2026-11-25"),
+        entry("Kid", "Congé des Fêtes", "2026-11-20", "2026-11-30"),
+        entry("Kid", "Camp", "2026-11-24", "2026-11-26", start="2026-11-24T09:00", end="2026-11-26T16:00"),
+        entry("Kid", "Kid: test de maths", "2026-11-25"),          # the same twice: said once
+        entry("Kid", "Kid: demain", "2026-11-26"),
+        entry("Other", "Other: piano", "2026-11-25"),
+        entry("Kid", "Jay's shift", "2026-11-25", layer="shifts"),
+    ]}
+
+    def test_one_kid_one_day(self):
+        events = mb.calendar_events(self.VIEW, "Kid", DATE, ["kiddo"])
+        self.assertEqual(events, [
+            {"time": "18:30", "fr": "Spectacle", "en": "Spectacle"},
+            {"time": "", "fr": "Test de maths", "en": "Test de maths"},
+            {"time": "", "fr": "Journée pédagogique", "en": "Journée pédagogique"},
+            {"time": "", "fr": "Congé des Fêtes", "en": "Congé des Fêtes"},
+            {"time": "", "fr": "Camp", "en": "Camp"},       # day two of a timed run: no start time
+        ])
+        self.assertEqual(mb.calendar_events(self.VIEW, "Nobody", DATE), [])
+
+    def test_titles(self):
+        self.assertEqual(mb.kid_title("Kid:", ["Kid"]), "Kid:")              # nothing left: the title as written
+        self.assertEqual(mb.kid_title("kid: x\n", ["Kid"]), "X")
+        self.assertEqual(len(mb.kid_title("x" * 300, [])), mb.MAX_TITLE)
+
+    def test_spoken_and_size(self):
+        events = mb.calendar_events(self.VIEW, "Kid", DATE, ["kiddo"])
+        fr = mb.render(mb.compose(KID, DATE, weather(), events, "fr", []), "fr", True)
+        self.assertIn("à dix-huit heures trente, Spectacle; Test de maths", fr)
+        en = mb.render(mb.compose(KID, DATE, weather(), events, "en", []), "en", False)
+        self.assertIn("On the agenda today: at 6:30 pm, Spectacle; Test de maths", en)
+        # The most a brief can carry: MAX_EVENTS titles at full length, all in the speech with every tier, under 4 KB.
+        big = [{"time": "08:15", "fr": "é" * mb.MAX_TITLE, "en": "é" * mb.MAX_TITLE}] * mb.MAX_EVENTS
+        with tempfile.TemporaryDirectory() as out:
+            real_synthesize = mb.synthesize
+            mb.synthesize = lambda spoken, lang, mp3, work: len(spoken) / 15.0  # Piper speaks about 15 characters a second
+            try:
+                brief, _ = mb.build_brief(KID, DATE, weather(), big, out, Path(out))
+            finally:
+                mb.synthesize = real_synthesize
+        self.assertEqual(brief["events"][0]["en"], "")   # the same title in both: stored once
+        size = len(json.dumps({**brief, "version": "00000000"}, ensure_ascii=False, separators=(",", ":")).encode())
+        self.assertLess(size, mb.MAX_BRIEF_BYTES)
+
+    def test_saved_view_file(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
+            json.dump(self.VIEW, f)
+        self.assertEqual(mb.fetch_calendar(f.name, DATE), self.VIEW)
+        Path(f.name).unlink()
 
 
 if __name__ == "__main__":
