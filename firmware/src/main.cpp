@@ -14,6 +14,7 @@
 #include "apps/chat/fox_finding.h"
 #include "apps/system/french_keyboard.h"
 #include "apps/system/places.h"
+#include "apps/remote/remote_control.h"
 #include "apps/chat/outbox.h"
 #include "apps/chat/voice_codec.h"
 #include <WebSocketsClient.h>
@@ -54,12 +55,12 @@
 namespace {
 constexpr char kApiBase[] = "https://supachat.net";
 constexpr char kApiHost[] = "supachat.net";
-// SHA-256 fingerprint of supachat.net's leaf certificate, issued 2026-10-09, expiring 2027-01-07.
+// SHA-256 fingerprint of supachat.net's leaf certificate, issued 2026-12-08, expiring 2027-03-08.
 // Since v0.57 this is only the fallback: connections first check the certificate chain against
 // ISRG Root X1 (kRootCa), which survives Caddy's renewals. A leaf pin breaks at every renewal:
 // v0.48 pinned the August certificate and has reached no server since Caddy replaced it on Oct 9.
 // The pin still helps while the clock is unset (chain checks need the date).
-constexpr char kTlsFingerprint[] = "B1 42 A0 82 80 8D CD A1 41 AC 56 43 65 E3 18 E7 96 EB D0 38 DB 01 1B 56 87 19 3A 0E 5D DC 31 6D";
+constexpr char kTlsFingerprint[] = "5E A9 47 35 B2 0A 9E F5 09 13 77 FD B1 C1 17 11 AE 4C 16 AC 5B 8E 7D A7 1C 04 EB 66 50 45 63 55";
 constexpr char kDeviceName[] = SUPACHAT_DEVICE_NAME;
 constexpr char kDeviceId[] = SUPACHAT_DEVICE_ID;
 #if defined(SUPACHAT_LANGUAGE_FR)
@@ -88,7 +89,7 @@ const char *failureText(const char *english) {
   if (frenchUi) for (const auto &pair : kFrench) if (!strcmp(english, pair[0])) return pair[1];
   return english;
 }
-constexpr char kFirmwareVersion[] = "v0.69";
+constexpr char kFirmwareVersion[] = "v0.70";
 // The author of the device's own notes to its owner: no account has this id.
 constexpr char kNoticeAuthor[] = "kidputer";
 // Lyrics show only when asked for: L (lyrics) in English, P (paroles) in French, turns them on and off; remembered.
@@ -1608,8 +1609,37 @@ void onWalkieEvent(WStype_t type, uint8_t *payload, size_t length) {
   }
 }
 
+// ---- R/C (v0.70; firmware/src/apps/remote/remote_control.h) ----
+// The car's packets share ESP-NOW with SupaChat: the radio task only copies them here, by their own magic,
+// and the loop hands them to the controller while the app is open.
+remote::Controller remoteCar;
+bool remoteOpen = false;
+uint8_t remoteKeysDown = 0;  // speed keys (bits 1-5) and Space (bit 0) down at the last loop
+uint32_t remoteDrawnAt = 0;
+struct CarRx { uint8_t mac[6]; uint8_t length; uint8_t data[sizeof(CarMsgHello) + 8]; };
+CarRx carRx[4];
+uint8_t carRxHead = 0, carRxTail = 0;
+portMUX_TYPE carRxMux = portMUX_INITIALIZER_UNLOCKED;
+
+bool queueCarPacket(const uint8_t *mac, const uint8_t *data, int length) {
+  uint32_t magic = 0;
+  if (length < static_cast<int>(sizeof(CarMsgHeader))) return false;
+  memcpy(&magic, data, sizeof(magic));
+  if (magic != CAR_PROTO_MAGIC) return false;
+  if (!remoteOpen || length > static_cast<int>(sizeof(CarRx::data))) return true;
+  portENTER_CRITICAL(&carRxMux);
+  const uint8_t next = (carRxHead + 1) % 4;
+  if (next != carRxTail) {
+    CarRx &slot = carRx[carRxHead]; memcpy(slot.mac, mac, 6); slot.length = static_cast<uint8_t>(length); memcpy(slot.data, data, length);
+    carRxHead = next;
+  }
+  portEXIT_CRITICAL(&carRxMux);
+  return true;
+}
+
 void onEspNowReceive(const uint8_t *mac, const uint8_t *data, int length) {
   if (chargingModeActive) return;
+  if (queueCarPacket(mac, data, length)) return;  // the R/C app's car, not SupaChat
   if (length < static_cast<int>(offsetof(EspNowPacket, payload))) return;
   const auto *packet = reinterpret_cast<const EspNowPacket *>(data);
   if (packet->magic != kEspNowMagic || packet->payloadLength > sizeof(packet->payload) ||
@@ -2621,7 +2651,7 @@ String serverStageText() {
 // messages travel (no server) and while the walkie is open.
 void applyRadioSleep() {
   if (WiFi.status() != WL_CONNECTED) return;
-  const bool awake = linkMode() != LinkMode::Online || screenMode == ScreenMode::Walkie;
+  const bool awake = linkMode() != LinkMode::Online || screenMode == ScreenMode::Walkie || screenMode == ScreenMode::Remote;
   if (awake == radioAwake) return;
   WiFi.setSleep(!awake); radioAwake = awake;
   Serial.printf("radio sleep %s\n", awake ? "off" : "on");
@@ -3699,10 +3729,93 @@ void drawSystem() {
   display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(6, 123); display.print(uiText("LEFT BACK", "GAUCHE RETOUR"));
 }
 
+// R/C's car seen from above, front up, with what is being sent: an arrow for driving and sliding, two
+// curved marks for spinning. Drawn with lines so it reads the same in both languages.
+void drawRemoteCar(int centreX, int centreY, const CarMsgDrive &drive, uint16_t colour) {
+  auto &display = uiCanvas;
+  display.drawRoundRect(centreX - 11, centreY - 16, 22, 32, 4, colour);
+  for (const int side : {-1, 1}) for (const int end : {-1, 1}) display.fillRect(centreX + side * 14 - 2, centreY + end * 10 - 5, 5, 10, colour);
+  const int dx = drive.right > 0 ? 1 : drive.right < 0 ? -1 : 0, dy = drive.forward > 0 ? -1 : drive.forward < 0 ? 1 : 0;
+  if (dx || dy) {
+    const int tipX = centreX + dx * 26, tipY = centreY + dy * 28;
+    const int baseX = centreX + dx * 18, baseY = centreY + dy * 20;
+    display.fillTriangle(tipX, tipY, baseX - dy * 7, baseY + dx * 7, baseX + dy * 7, baseY - dx * 7, TFT_GREEN);
+  }
+  if (drive.turn) {
+    const int way = drive.turn > 0 ? 1 : -1;  // clockwise seen from above
+    // Past the front and the back, clear of the driving arrow: the front moves right, the back left.
+    for (const int end : {-1, 1}) {
+      const int y = centreY + end * 34, head = end < 0 ? way : -way, tip = centreX + 9 * head;
+      display.drawLine(centreX - 8, y, centreX + 8, y, TFT_GREEN);
+      display.fillTriangle(tip, y, tip - 5 * head, y - 4, tip - 5 * head, y + 4, TFT_GREEN);
+    }
+  }
+}
+
 void drawRemote() {
   auto &display = uiCanvas; display.fillScreen(TFT_BLACK); drawHeader("R/C");
-  display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(12, 56); display.print(uiText("NOTHING CONNECTED YET", "RIEN DE CONNECTE"));
-  display.setCursor(6, 123); display.print(uiText("LEFT BACK", "GAUCHE RETOUR"));
+  remoteDrawnAt = millis();
+  const uint32_t now = millis();
+  display.setTextSize(2);
+  if (!espNowActive) {
+    display.setTextColor(TFT_RED, TFT_BLACK); display.setCursor(6, 28); display.print(uiText("RADIO OFF", "RADIO COUPEE"));
+    display.setTextSize(1); display.setTextColor(TFT_WHITE, TFT_BLACK); display.setCursor(6, 52);
+    display.print(uiText("STOP THE MUSIC, THEN WAIT A BIT", "ARRETE LA MUSIQUE ET ATTENDS"));
+    display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(6, 123); display.print(uiText("MENU BACK", "MENU RETOUR"));
+    return;
+  }
+  const remote::View view = remoteCar.view(now);
+  if (view == remote::View::Searching) {
+    uint8_t channel = 0; wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE; esp_wifi_get_channel(&channel, &second);
+    display.setTextColor(TFT_YELLOW, TFT_BLACK); display.setCursor(6, 28); display.print(uiText("LOOKING FOR THE CAR", "JE CHERCHE L'AUTO"));
+    display.setTextSize(1); display.setTextColor(TFT_WHITE, TFT_BLACK); display.setCursor(6, 52);
+    display.print(uiText("TURN THE CAR ON AND KEEP IT CLOSE", "ALLUME L'AUTO, GARDE-LA PRES"));
+    display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(6, 66);
+    display.print(uiText("WI-FI CHANNEL ", "CANAL WI-FI ")); display.print(channel);
+    display.setCursor(6, 123); display.print(uiText("MENU BACK", "MENU RETOUR"));
+    return;
+  }
+  if (view == remote::View::Choosing) {
+    display.setTextColor(TFT_WHITE, TFT_BLACK); display.setCursor(6, 24); display.print(uiText("PICK A CAR", "CHOISIS L'AUTO"));
+    for (int index = 0; index < remoteCar.carCount(); index++) {
+      const bool selected = index == remoteCar.selection();
+      const int y = 44 + index * 18;
+      if (selected) display.fillRect(0, y - 2, 240, 18, TFT_DARKGREEN);
+      display.setTextColor(TFT_WHITE, selected ? TFT_DARKGREEN : TFT_BLACK); display.setCursor(6, y); display.print(remoteCar.carAt(index).name);
+    }
+    display.setTextSize(1); display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(6, 123);
+    display.print(uiText("UP/DOWN  ENTER OK  MENU BACK", "HAUT/BAS  ENTER OK  MENU RETOUR"));
+    return;
+  }
+  const remote::Car &car = *remoteCar.car();
+  const CarMsgDrive &drive = remoteCar.lastDrive();
+  const bool moving = drive.forward || drive.right || drive.turn;
+  display.setTextColor(TFT_WHITE, TFT_BLACK); display.setCursor(6, 26); display.print(car.name);
+  if (view == remote::View::Driving) {
+    display.setTextColor(TFT_GREEN, TFT_BLACK); display.setCursor(6, 46); display.print(moving ? uiText("DRIVING", "ROULE") : uiText("READY", "PRETE"));
+    display.setTextColor(TFT_WHITE, TFT_BLACK); display.setCursor(6, 68); display.print(uiText("SPEED ", "VITESSE ")); display.print(remoteCar.speed());
+    const int barsX = 6 + (frenchUi ? 9 : 7) * 12 + 6;
+    for (int step = 1; step <= remote::kSpeedSteps; step++) {
+      const int height = 4 + step * 2;
+      if (step <= remoteCar.speed()) display.fillRect(barsX + (step - 1) * 11, 82 - height, 8, height, TFT_GREEN);
+      else display.drawRect(barsX + (step - 1) * 11, 82 - height, 8, height, TFT_DARKGREY);
+    }
+    // The car stops by itself under 15 cm (acebott-car carcore kObstacleStopCm).
+    const uint8_t cm = car.obstacleCm;
+    display.setTextColor(cm == 255 ? TFT_DARKGREY : cm < 15 ? TFT_RED : cm < 30 ? TFT_YELLOW : TFT_WHITE, TFT_BLACK); display.setCursor(6, 90);
+    if (cm == 255) display.print(uiText("NOTHING AHEAD", "RIEN DEVANT"));
+    else { display.print(uiText("AHEAD ", "DEVANT ")); display.print(cm); display.print(" CM"); }
+  } else {
+    const bool lost = view == remote::View::Lost;
+    display.setTextColor(lost ? TFT_RED : TFT_YELLOW, TFT_BLACK); display.setCursor(6, 46);
+    display.print(lost ? uiText("CAR LOST", "AUTO PERDUE") : uiText("BUSY", "OCCUPEE"));
+    display.setTextSize(1); display.setTextColor(TFT_WHITE, TFT_BLACK); display.setCursor(6, 68);
+    display.print(lost ? uiText("TURN IT ON OR COME CLOSER", "ALLUME-LA OU APPROCHE-TOI") : uiText("ANOTHER REMOTE IS DRIVING IT", "UNE AUTRE MANETTE LA CONDUIT"));
+  }
+  drawRemoteCar(210, 66, view == remote::View::Driving ? drive : CarMsgDrive{}, view == remote::View::Driving ? TFT_WHITE : TFT_DARKGREY);
+  display.setTextSize(1); display.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  display.setCursor(6, 112); display.print(uiText("ARROWS DRIVE  A D SLIDE  SPACE HORN", "FLECHES ROULE  A D COTE  ESPACE KLAXON"));
+  display.setCursor(6, 123); display.print(uiText("1-5 SPEED  MENU BACK", "1-5 VITESSE  MENU RETOUR"));
 }
 
 void openAlarmSoundPicker();
@@ -4022,6 +4135,7 @@ void drawIdleClock() {
 // It takes over from any screen but the walkie, the hunt and charging, once the clock is set.
 bool idleClockAllowed() {
   if (ringingNow() != Ringing::None || voiceRecording || spacePttHeld) return false;
+  if (screenMode == ScreenMode::Remote && remoteOpen && remoteCar.connected(millis())) return false;  // a car is being driven
   return screenMode != ScreenMode::Walkie && screenMode != ScreenMode::VoiceMessages && screenMode != ScreenMode::FoxFinding &&
          screenMode != ScreenMode::Charging && screenMode != ScreenMode::ChargingConfirm;
 }
@@ -4606,6 +4720,61 @@ bool navUp() { return physicalKeyAt(11, 2); }
 bool navLeft() { return physicalKeyAt(10, 3); }
 bool navDown() { return physicalKeyAt(11, 3); }
 bool navRight() { return physicalKeyAt(12, 3); }
+
+// R/C, every loop: open and close the controller with the screen, feed it the car's packets, send what it
+// says with the keys held now. Leaving sends one DRIVE of zeros, so the car stops at once.
+void serviceRemote() {
+  static const uint8_t broadcast[] = {0xff,0xff,0xff,0xff,0xff,0xff};
+  uint8_t out[sizeof(CarMsgHorn) + sizeof(CarMsgDrive)];
+  const uint32_t now = millis();
+  const bool wanted = screenMode == ScreenMode::Remote && !sleeping;
+  if (!wanted) {
+    if (remoteOpen) {
+      const size_t length = remoteCar.stop(out, sizeof out);
+      if (length && espNowActive) esp_now_send(broadcast, out, length);
+      remoteOpen = false; Serial.println("R/C closed");
+    }
+    return;
+  }
+  if (!remoteOpen) {
+    uint8_t self[6] = {}; esp_wifi_get_mac(WIFI_IF_STA, self);
+    portENTER_CRITICAL(&carRxMux); carRxHead = carRxTail = 0; portEXIT_CRITICAL(&carRxMux);
+    remoteCar.open(now, self); remoteOpen = true; remoteKeysDown = 0xff; renderDirty = true;  // keys already down at opening don't count
+    Serial.println("R/C open");
+  }
+  for (;;) {
+    CarRx packet;
+    portENTER_CRITICAL(&carRxMux);
+    const bool got = carRxTail != carRxHead;
+    if (got) { packet = carRx[carRxTail]; carRxTail = (carRxTail + 1) % 4; }
+    portEXIT_CRITICAL(&carRxMux);
+    if (!got) break;
+    remoteCar.onPacket(packet.mac, packet.data, packet.length, now);
+  }
+  if (!espNowActive) return;
+  // Keys count only while the screen shows the app: not under the idle clock, a ringing alert or a quarantine.
+  remote::Held held;
+  if (!idleClockShown && ringingNow() == Ringing::None && !inputQuarantined) {
+    held.forward = navUp(); held.back = navDown(); held.spinLeft = navLeft(); held.spinRight = navRight();
+    held.slideLeft = physicalKeyAt(2, 2); held.slideRight = physicalKeyAt(4, 2);  // A and D
+  }
+  // Presses: 1-5 (the top row's second to sixth keys) set the speed, Space sounds the horn. Found by comparing
+  // the keys down with the last loop's, since the keyboard's own change flag misses a swap of one key for another.
+  uint8_t down = 0;
+  if (!idleClockShown && ringingNow() == Ringing::None && !inputQuarantined && remoteCar.car()) {
+    for (int step = 1; step <= remote::kSpeedSteps; step++) if (physicalKeyAt(step, 0)) down |= 1 << step;
+    if (physicalKeyAt(13, 3)) down |= 1;
+  }
+  const uint8_t pressed = down & ~remoteKeysDown; remoteKeysDown = down;
+  for (int step = 1; step <= remote::kSpeedSteps; step++) if (pressed & (1 << step)) { remoteCar.setSpeed(step); playNextTone(); renderDirty = true; }
+  if (pressed & 1) {
+    const size_t length = remoteCar.horn(out, sizeof out);
+    if (length) esp_now_send(broadcast, out, length);
+  }
+  const size_t length = remoteCar.service(now, held, out, sizeof out);
+  if (length) esp_now_send(broadcast, out, length);
+  if (now - remoteDrawnAt >= 250) renderDirty = true;
+}
 
 size_t utf8CharacterCount(const String &text) {
   size_t count = 0;
@@ -6072,7 +6241,16 @@ bool handleAppKeys(const Keyboard_Class::KeysState &keys, bool goUp, bool goDown
     }
     playNextTone(); renderDirty = true; return true;
   }
-  if (screenMode == ScreenMode::Remote || screenMode == ScreenMode::System) {
+  if (screenMode == ScreenMode::Remote) {
+    // Driving keys (arrows, A, D held; 1-5 and Space pressed) are read by serviceRemote from the key matrix:
+    // isChange() only sees the number of keys change, so a key pressed as another is let go never comes here.
+    if (remoteCar.view(millis()) == remote::View::Choosing) {
+      if (goUp || goDown) { remoteCar.moveSelection(goUp ? -1 : 1); playNextTone(); }
+      else if (keys.enter) { remoteCar.takeSelection(); playNextTone(); }
+    }
+    renderDirty = true; return true;
+  }
+  if (screenMode == ScreenMode::System) {
     if (goLeft || keys.enter) { screenMode = ScreenMode::Home; playNextTone(); renderDirty = true; }
     return true;
   }
@@ -6474,7 +6652,7 @@ static void loopBody() {
   M5Cardputer.update();
   if (M5Cardputer.BtnA.isPressed()) lastUserInputAt = millis();
   if (morningReload) { morningReload = false; loadMorningBrief(); renderDirty = true; }
-  serviceClockTrust(); serviceNightCheckAwake(); judgePlaceScan(); servicePlaceSave(); serviceBrightnessLog(); sampleBattery(); handleKeyboard(); serviceFoxFinding(); serviceClockApps();
+  serviceClockTrust(); serviceNightCheckAwake(); judgePlaceScan(); servicePlaceSave(); serviceBrightnessLog(); sampleBattery(); handleKeyboard(); serviceRemote(); serviceFoxFinding(); serviceClockApps();
   if (ringingNow() != Ringing::None && M5Cardputer.BtnA.wasClicked()) {
     if (clockapps::reached(millis(), ringKeysFrom)) dismissRinging(true);
     delay(2); return;

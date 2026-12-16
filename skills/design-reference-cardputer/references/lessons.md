@@ -8,6 +8,7 @@ Each item says where it came from. Add to this list; don't delete from it unless
 - **The key that dismisses the splash must not reach the next screen.** Boot and charging mode have an input quarantine (`docs/firmware-fixes-backlog.md`, item 1). A new full-screen transition that consumes a held key needs the same thought.
 - **A hint on a text entry screen can't name an arrow as the way out.** The Wi-Fi password screen said LEFT CANCEL, but Left without Fn types a comma there (Jay, 2026-11-10). Text screens name the rear button, MENU; a new text screen's hints are checked against its key handler, not against the navigation screens' wording.
 - **The French layout is a table, read by key position.** v0.44 to v0.57 remapped Shift+/ to é, so ? could not be typed in French at all (Jay, 2026-11-10). Chat now types CSA from `french_keyboard.h`; its host test fails if any required character or printable ASCII becomes unreachable, and the TOUCHES page is generated from it. Add keys there, never as one-off cases in `main.cpp`.
+- **The keyboard's change flag counts keys, it doesn't compare them.** M5Cardputer's `isChange()` is true only when the number of keys down changes, so letting go of one key as another goes down (A up, 5 down, in one scan) never reaches `handleKeyboard`. The R/C app's first build lost its speed key that way (runtime emulator `rc-drive`, 2026-12-16). A screen where keys are held and swapped (R/C) reads presses itself from `keyList()`, comparing with the last loop.
 - **Back has two routes.** The rear button and the top-left key both go back one level (Fn + top-left while typing). A screen reachable from two places must go back to where it came from.
 
 ## Sound
@@ -76,3 +77,8 @@ Each item says where it came from. Add to this list; don't delete from it unless
 
 - **A label one letter past a tile gets a shorter word, and the screen's header says it in full.** BRIGHTNESS is 10 letters; the tile is BRIGHT (LUMIERE) and the header BRIGHTNESS (LUMINOSITE). They filled HOME's short last page, so no tile moved.
 - **A header title runs into the network word at x=106.** "AJOUTER A UN LIEU" (17 letters at x1) reached it on the runtime emulator's shot; a header holds 16 letters at most. Long titles go in the screen's first line instead (2026-11-25, `places-fr`).
+
+## R/C (v0.70)
+
+- **Keys held to drive are positions, not words.** The arrows drive and spin, A and D slide left and right: a pair beside each other, read by where they sit, so the first-letter rule above doesn't apply to them (the hint says `A D SLIDE` / `A D COTE`). The horn is Space, not H (KLAXON in French). Left drives here, so the hint names MENU for back, as the text screens do (2026-12-16).
+- **Status at x2, keys at x1.** Car name, READY or DRIVING, speed and the distance ahead are read at a glance while driving (x2); the two hint lines are x1. The French hint line is 38 of 39 characters: a longer word needs a page of its own, not smaller type (runtime emulator `rc-fr`).

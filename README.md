@@ -23,7 +23,7 @@ A multi-function pal for kids too young for a phone, on M5Stack Cardputer ADV ha
 | Music (`MUSIC`) | Songs from the SD card and Navidrome, liked list, search, the owner's playlist synced to the card | `firmware/src/apps/media/` |
 | Audiobooks (`BOOKS`) | Books from the card and Navidrome, school-night stop on the children's devices | `firmware/src/apps/media/` |
 | Time (`TIMER`, `ALARM`, `STOPWATCH`, `SCREEN`) | Timer, alarm with songs, stopwatch, screen-time limit | `firmware/src/apps/time/` |
-| Remote control (`R/C`) | Placeholder: nothing connected yet | `firmware/src/main.cpp` |
+| Remote control (`R/C`) | Drives the ACEBOTT Mecanum car ([acebott-car](https://github.com/JayPloss/acebott-car)) over ESP-NOW: finds it, arrows drive and spin, A and D slide, 1-5 speed, Space horn; leaving stops it | `firmware/src/apps/remote/` |
 | Utilities (`WI-FI`, `VOLUME`, `STATUS`, `LANGUAGE`, `CHARGING`, `CHANGELOG`, `SYSTEM`, `BRIGHT`, `PLACES`) | English/French interface and Canadian French keyboard, key help, emoji, keypress song, charging mode, idle clock and dimming | `firmware/src/apps/system/`, `firmware/src/main.cpp` |
 
 The home screen, main loop, power and idle handling, and most screens still live in `firmware/src/main.cpp`;
