@@ -16,6 +16,7 @@ gates below apply to firmware mutation, not to a read-only identity lookup.
 3. Map only known identities:
    - Albie: `28:84:85:76:a4:94` (Papa's former hardware, since 2026-11-23), environment `cardputer-adv`.
    - Julien/Juju: `28:84:85:75:5e:fc`, environment `juju`.
+   - Papa: `b8:1f:3f:6f:5d:08` (new hardware since 2026-12-17), environment `papa`.
 4. Stop on an unknown or ambiguous MAC.
 5. Compile the exact environment before upload.
 6. Upload only to the currently resolved port and require all esptool hashes to verify.
