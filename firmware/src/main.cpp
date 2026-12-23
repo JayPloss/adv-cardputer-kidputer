@@ -7,6 +7,7 @@
 #include "apps/time/clock_apps.h"
 #include "apps/time/clock_trust.h"
 #include "apps/time/morning.h"
+#include "apps/time/school_days.h"
 #ifdef EMU_HEAP_START
 // The runtime emulator's build only: stand-ins for the device functions it can't model (the list and why are there).
 #include "../tools/not-emulated.h"
@@ -3844,6 +3845,16 @@ bool wallClock(struct tm &value) { return getLocalTime(&value, 10); }
 // The time alarms ring by: synced, or kept by the chip since a sync. Never a guess after a power loss, which is
 // behind by however long the device was off and would ring at a wrong hour.
 bool alarmClock(struct tm &value) { return clocktrust::alarmsRing(clockTrust, clockNowS()) && getLocalTime(&value, 10); }
+
+// Smart alarms (docs/smart-alarms.md): the kid's school days, read from the card at boot and after each download.
+// Empty with no card or no table: SCHOOL alarms then ring Monday to Friday.
+schooldays::Table schoolDays;
+long wallDay(const struct tm &value) { return schooldays::civilDay(value.tm_year + 1900, value.tm_mon + 1, value.tm_mday); }
+int32_t alarmMinutesUntil(const struct tm &value, int *next = nullptr) {
+  return alarms.minutesUntil(value.tm_wday, value.tm_hour, value.tm_min, next, wallDay(value), &schoolDays);
+}
+String schoolReason(long day);
+bool alarmsDue(const struct tm &value) { return alarms.due(value.tm_wday, value.tm_yday, value.tm_hour, value.tm_min, wallDay(value), &schoolDays); }
 // The time the parents' quiet-time rules read: exact on a recent sync, 10 minutes late on a stale clock, and
 // none at all when the clock is unknown or over 72 h old (docs/morning-overview.md).
 bool ruleClock(struct tm &value) {
@@ -3864,7 +3875,10 @@ String alarmTimeText(uint8_t hour, uint8_t minute) {
 String ringingAlarmText() {
   if (alarms.ringing < 0 || alarms.ringing >= alarms.count) return "";
   const clockapps::AlarmEntry &entry = alarms.entries[alarms.ringing];
-  return alarmTimeText(entry.hour, entry.minute);
+  // The time it rang: a SCHOOL alarm moved earlier for an event shows that time, not the one it is set for.
+  struct tm now{};
+  const int at = wallClock(now) ? entry.ringMinute(wallDay(now), now.tm_wday, &schoolDays) : -1;
+  return at >= 0 ? alarmTimeText(at / 60, at % 60) : alarmTimeText(entry.hour, entry.minute);
 }
 
 String clockLine() {
@@ -3944,11 +3958,12 @@ String alarmSongTitle(const String &path) {
 int alarmRowCount() { return alarms.count + (alarms.count < clockapps::kMaxAlarms ? 1 : 0); }
 bool alarmOnAddRow() { return alarmRow >= alarms.count; }
 
-void drawAlarmSwitch(int centreX, int y, bool on, bool selected) {
+// A switch: outlined when off, a check on green when on, on cyan for SCHOOL (v0.71, by the kid's school days).
+void drawAlarmSwitch(int centreX, int y, bool on, bool selected, bool school = false) {
   auto &display = uiCanvas;
   const int left = centreX - 8;
   if (on) {
-    display.fillRect(left, y, 16, 16, TFT_GREEN);
+    display.fillRect(left, y, 16, 16, school ? TFT_CYAN : TFT_GREEN);
     // A check mark, drawn: Font0 has none that reads at this size.
     for (int thick = 0; thick < 2; thick++) {
       display.drawLine(left + 3, y + 8 + thick, left + 6, y + 11 + thick, TFT_BLACK);
@@ -4012,7 +4027,7 @@ void drawAlarm() {
       display.setTextColor(TFT_BLACK, box);
     } else display.setTextColor(timeColour, TFT_BLACK);
     display.setCursor(6, y + 1); display.print(time);
-    drawAlarmSwitch(kAlarmWeekdaysX, y, entry.weekdays, selectedRow && alarmColumn == AlarmColumn::Weekdays);
+    drawAlarmSwitch(kAlarmWeekdaysX, y, entry.weekdays, selectedRow && alarmColumn == AlarmColumn::Weekdays, entry.school);
     drawAlarmSwitch(kAlarmWeekendsX, y, entry.weekends, selectedRow && alarmColumn == AlarmColumn::Weekends);
     drawAlarmSound(kAlarmSoundX, y, alarmSounds[row].length() > 0, selectedRow && alarmColumn == AlarmColumn::Sound);
   }
@@ -4030,6 +4045,12 @@ void drawAlarm() {
       snprintf(status, sizeof(status), "%s", uiText("NOT A TIME: DEL UNDOES A DIGIT", "PAS UNE HEURE: DEL EFFACE"));
       statusColour = TFT_RED;
     } else snprintf(status, sizeof(status), "%s", uiText("KEEP TYPING: 0730 IS 7:30 AM", "CONTINUE: 0730 DONNE 07:30"));
+  } else if (alarmColumn == AlarmColumn::Weekdays && !alarmOnAddRow() && alarms.entries[alarmRow].weekdays) {
+    // What the weekday switch does, and that Enter has one more state.
+    if (!alarms.entries[alarmRow].school) snprintf(status, sizeof(status), "%s", uiText("ENTER AGAIN: SCHOOL DAYS ONLY", "ENTER ENCORE: JOURS D'ECOLE"));
+    else if (schoolDays.empty()) snprintf(status, sizeof(status), "%s", uiText("SCHOOL DAYS: NO CALENDAR, MON-FRI", "JOURS D'ECOLE: PAS DE CALENDRIER"));
+    else snprintf(status, sizeof(status), "%s", uiText("SCHOOL DAYS, FROM THE CALENDAR", "JOURS D'ECOLE, SELON LE CALENDRIER"));
+    statusColour = TFT_CYAN;
   } else if (alarmColumn == AlarmColumn::Sound && !alarmOnAddRow()) {
     // The song's name can hold accents: drawn below, through printFont0Text.
     statusColour = alarmSounds[alarmRow].length() ? TFT_GREEN : TFT_WHITE;
@@ -4043,10 +4064,11 @@ void drawAlarm() {
     statusColour = TFT_YELLOW;
   } else {
     int next = -1;
-    const int32_t minutes = alarms.minutesUntil(now.tm_wday, now.tm_hour, now.tm_min, &next);
+    const int32_t minutes = alarmMinutesUntil(now, &next);
     // On a clock the chip kept since its last sync, the times are marked as estimates (~), not refused.
     const char *mark = clockTier() == clocktrust::Tier::Estimated ? "~" : "";
     if (minutes < 0) snprintf(status, sizeof(status), "%s", alarms.count ? uiText("NO ALARM IS ON", "AUCUN REVEIL ACTIF") : "");
+    else if (minutes >= 2 * 1440) snprintf(status, sizeof(status), "%s%s%d %s", mark, uiText("NEXT RINGS IN ", "PROCHAIN DANS "), static_cast<int>(minutes / 1440), uiText("DAYS", "JOURS"));
     else if (minutes >= 60) snprintf(status, sizeof(status), "%s%s%d H %d MIN", mark, uiText("NEXT RINGS IN ", "PROCHAIN DANS "), static_cast<int>(minutes / 60), static_cast<int>(minutes % 60));
     else snprintf(status, sizeof(status), "%s%s%d MIN", mark, uiText("NEXT RINGS IN ", "PROCHAIN DANS "), static_cast<int>(minutes));
     statusColour = minutes < 0 ? TFT_DARKGREY : *mark ? TFT_YELLOW : TFT_GREEN;
@@ -4088,6 +4110,25 @@ String font0Cp437Text(const String &text);
 // Centred, with accents (É in ESTIMÉ): Font0 draws CP437, one byte a letter.
 void centerFont0(const String &text, int y, uint8_t size, uint16_t colour, uint16_t background) { centerText(font0Cp437Text(text), y, size, colour, background); }
 
+// One line on a day off or a ped day, for a device with a SCHOOL alarm: today's until its alarm time would have
+// passed, then tomorrow's. Empty when there is nothing to say.
+String schoolDayNote(const struct tm &now) {
+  bool any = false;
+  for (int row = 0; row < alarms.count; row++) any = any || (alarms.entries[row].weekdays && alarms.entries[row].school);
+  if (!any || schoolDays.empty()) return "";
+  const long today = wallDay(now);
+  for (long day : {today, today + 1}) {
+    if (day == today && now.tm_hour >= 12) continue;  // the afternoon looks at tomorrow
+    const char letter = schoolDays.kind(day);
+    if (letter != 'N' && letter != 'G') continue;
+    const String reason = schoolReason(day);
+    const String when = day == today ? uiText("TODAY", "AUJOURD'HUI") : uiText("TOMORROW", "DEMAIN");
+    if (letter == 'N') return when + uiText(", NO SCHOOL: ", ", PAS D'ECOLE: ") + reason;
+    return when + ": " + reason;
+  }
+  return "";
+}
+
 void drawIdleClock() {
   auto &display = uiCanvas; display.fillScreen(TFT_BLACK);
   struct tm now{};
@@ -4102,7 +4143,7 @@ void drawIdleClock() {
     // The guess is behind by however long the device was off: no date, no alarm countdown by it.
     centerText(uiText("TIME UNKNOWN", "HEURE INCONNUE"), 70, 2, TFT_ORANGE, TFT_BLACK);
     centerText(uiText("CONNECT TO WI-FI", "CONNECTE LE WI-FI"), 94, 2, TFT_WHITE, TFT_BLACK);
-    if (alarms.minutesUntil(now.tm_wday, now.tm_hour, now.tm_min) >= 0)
+    if (alarmMinutesUntil(now) >= 0)
       centerText(uiText("ALARMS RING ONCE IT IS SET", "LES REVEILS SONNERONT APRES"), 112, 1, TFT_DARKGREY, TFT_BLACK);
     return;
   }
@@ -4111,21 +4152,30 @@ void drawIdleClock() {
   const bool estimated = tier == clocktrust::Tier::Estimated;
   if (estimated) centerFont0(uiText("ESTIMATED", "ESTIMÉ"), 86, 1, TFT_YELLOW, TFT_BLACK);
   int next = -1;
-  const int32_t minutes = alarms.minutesUntil(now.tm_wday, now.tm_hour, now.tm_min, &next);
+  const int32_t minutes = alarmMinutesUntil(now, &next);
   if (alarms.snoozed) {
     centerText(uiText("ALARM SNOOZED", "REVEIL REPORTE"), 94, 2, TFT_YELLOW, TFT_BLACK);
   } else if (minutes >= 0 && next >= 0) {
-    const clockapps::AlarmEntry &entry = alarms.entries[next];
-    snprintf(text, sizeof(text), "%s %s%02u:%02u", uiText("ALARM", "REVEIL"), estimated ? "~" : "", entry.hour, entry.minute);
+    // The time it will ring, which a SCHOOL alarm can move earlier, not the time it is set for.
+    const int ringsAt = (now.tm_hour * 60 + now.tm_min + minutes) % 1440;
+    snprintf(text, sizeof(text), "%s %s%02d:%02d", uiText("ALARM", "REVEIL"), estimated ? "~" : "", ringsAt / 60, ringsAt % 60);
     centerText(text, 94, 2, night ? TFT_DARKGREEN : TFT_GREEN, TFT_BLACK);
-    // Within a day, how long; further off, which day.
-    if (minutes >= 1440) snprintf(text, sizeof(text), "%s", kDayNames[language][(now.tm_wday + (now.tm_hour * 60 + now.tm_min + minutes) / 1440) % 7]);
+    // Within a day, how long; within a week, which day; further off (a school break), the date.
+    const int daysAhead = (now.tm_hour * 60 + now.tm_min + minutes) / 1440;
+    if (daysAhead >= 7) {
+      struct tm on = now; on.tm_mday += daysAhead; on.tm_isdst = -1; mktime(&on);
+      snprintf(text, sizeof(text), "%s %d %s", kDayNames[language][on.tm_wday], on.tm_mday, kMonthNames[language][on.tm_mon]);
+    } else if (minutes >= 1440) snprintf(text, sizeof(text), "%s", kDayNames[language][(now.tm_wday + daysAhead) % 7]);
     else if (minutes >= 60) snprintf(text, sizeof(text), "%s%d H %02d MIN", uiText("IN ", "DANS "), static_cast<int>(minutes / 60), static_cast<int>(minutes % 60));
     else snprintf(text, sizeof(text), "%s%d MIN", uiText("IN ", "DANS "), static_cast<int>(minutes));
     centerText(text, 112, 1, TFT_DARKGREY, TFT_BLACK);
   } else {
     centerText(uiText("NO ALARM ON", "AUCUN REVEIL ACTIF"), 100, 1, TFT_DARKGREY, TFT_BLACK);
   }
+  // Smart alarms: why a SCHOOL alarm is quiet, today or tomorrow (the evening before), in the parent's words.
+  const String why = sleepTimer.on ? String() : schoolDayNote(now);
+  // A line too long is cut with ~, never shrunk (AGENDA has it whole).
+  if (why.length()) centerFont0(utf8Head(why, 39) == why ? why : utf8Head(why, 38) + "~", 123, 1, TFT_CYAN, TFT_BLACK);
   if (sleepTimer.on) {
     snprintf(text, sizeof(text), "%s%s", uiText("SLEEP ", "DODO "), clockText(sleepTimer.leftSeconds(millis())).c_str());
     centerText(text, 123, 1, TFT_CYAN, TFT_BLACK);
@@ -4230,7 +4280,7 @@ bool nightCheckDue(int *yearDay = nullptr) {
 int64_t nextAlarmAtS() {
   struct tm wall{};
   if (!alarmClock(wall)) return 0;
-  const int32_t minutes = alarms.minutesUntil(wall.tm_wday, wall.tm_hour, wall.tm_min);
+  const int32_t minutes = alarmMinutesUntil(wall);
   if (minutes <= 0) return 0;
   return clockNowS() - wall.tm_sec + static_cast<int64_t>(minutes) * 60;
 }
@@ -4314,7 +4364,7 @@ bool serviceAlarmCheck() {
       if (nowS >= alarmCheckTargetS && nowS - alarmCheckTargetS < kAlarmCatchUpS) {
         struct tm target{}; const time_t at = static_cast<time_t>(alarmCheckTargetS);
         localtime_r(&at, &target);
-        if (alarms.due(target.tm_wday, target.tm_yday, target.tm_hour, target.tm_min)) {
+        if (alarmsDue(target)) {
           Serial.println("ALARM check: the corrected clock is past the alarm; ringing now");
           alarmRinging = true; startRinging();
         }
@@ -4507,7 +4557,7 @@ void serviceClockApps() {
   if (now - lastAlarmCheckAt >= 1000) {
     lastAlarmCheckAt = now;
     struct tm wall{};
-    if (alarmClock(wall) && alarms.due(wall.tm_wday, wall.tm_yday, wall.tm_hour, wall.tm_min)) { alarmRinging = true; ring = true; }
+    if (alarmClock(wall) && alarmsDue(wall)) { alarmRinging = true; ring = true; }
   }
   if (ring) startRinging();
   if (warning != clockapps::Warning::None && !ring) {
@@ -4610,8 +4660,12 @@ bool handleAlarmKeys(const Keyboard_Class::KeysState &keys, int digit, bool goUp
       alarmColumn = AlarmColumn::Weekdays; return true;
     }
     if (alarmColumn == AlarmColumn::Sound) { openAlarmSoundPicker(); return true; }
-    bool &day = alarmColumn == AlarmColumn::Weekdays ? entry.weekdays : entry.weekends;
-    day = !day;
+    // The weekday switch steps off, MON-FRI, SCHOOL (by the kid's school days), off.
+    if (alarmColumn == AlarmColumn::Weekdays) {
+      if (!entry.weekdays) { entry.weekdays = true; entry.school = false; }
+      else if (!entry.school) entry.school = true;
+      else { entry.weekdays = false; entry.school = false; }
+    } else entry.weekends = !entry.weekends;
     if (alarms.ringing == alarmRow && !entry.on()) alarms.snoozed = false;
     editAlarm(alarmRow, entry.hour, entry.minute);
     return true;
@@ -5634,12 +5688,18 @@ void agendaLines(std::vector<String> &lines, std::vector<uint16_t> &colours) {
     }
   struct tm now{};
   if (alarmClock(now)) {
-    const bool weekend = now.tm_wday == 0 || now.tm_wday == 6;
+    // Today's rings as they will happen: a SCHOOL alarm moved earlier or quiet by the school days.
+    const long today = wallDay(now);
     for (int row = 0; row < alarms.count; row++) {
-      const clockapps::AlarmEntry &entry = alarms.entries[row];
-      if (!(weekend ? entry.weekends : entry.weekdays) || entry.hour * 60 + entry.minute <= now.tm_hour * 60 + now.tm_min) continue;
-      char text[32]; snprintf(text, sizeof(text), "%02u:%02u %s", entry.hour, entry.minute, uiText("Alarm", "Réveil"));
+      const int at = alarms.entries[row].ringMinute(today, now.tm_wday, &schoolDays);
+      if (at < 0 || at <= now.tm_hour * 60 + now.tm_min) continue;
+      char text[32]; snprintf(text, sizeof(text), "%02d:%02d %s", at / 60, at % 60, uiText("Alarm", "Réveil"));
       wrapInto(text, TFT_GREEN, lines, colours);
+    }
+    const char letter = schoolDays.kind(today);
+    if (letter == 'N' || letter == 'G') {
+      const String reason = schoolReason(today);
+      if (reason.length()) wrapInto(letter == 'N' ? String(uiText("No school: ", "Pas d'école : ")) + reason : reason, TFT_CYAN, lines, colours);
     }
     if (kSchoolNightRules && clockapps::schoolNightStopInMs(now.tm_wday, 21, 20, 0) > 0)
       wrapInto(uiText("21:30 Book stops (school night)", "21:30 Livre arrêté (soir d'école)"), TFT_ORANGE, lines, colours);
@@ -5711,6 +5771,78 @@ bool handleMorningKeys(const Keyboard_Class::KeysState &keys, bool goUp, bool go
   renderDirty = true; return true;
 }
 
+bool downloadToCard(const String &path, const String &file, int expectedBytes);
+
+// Smart alarms' table on the card (docs/smart-alarms.md). The network task replaces the file; the loop reads it.
+constexpr char kSchoolDaysFile[] = "/supachat-days.json";
+volatile bool schoolDaysReload = true;
+String schoolDaysVersion;
+long schoolReasonDay = -2;
+bool schoolReasonFrench = false;
+String schoolReasonText;
+
+// A table file read into `table`; false (table empty) if it is missing, unreadable or not a whole valid table.
+// The reasons stay on the card: only the letters and the shifts are kept in RAM (about 400 bytes).
+bool readSchoolDays(const String &path, schooldays::Table &table, String &version) {
+  table.clear(); version = "";
+  File file = SD.open(path, FILE_READ);
+  if (!file) return false;
+  JsonDocument filter; filter["version"] = true; filter["from"] = true; filter["days"] = true; filter["shift"] = true;
+  JsonDocument document;
+  const DeserializationError error = deserializeJson(document, file, DeserializationOption::Filter(filter));
+  file.close();
+  if (error) { Serial.printf("SCHOOL days %s unreadable: %s\n", path.c_str(), error.c_str()); return false; }
+  std::vector<std::pair<std::string, int>> shifts;
+  for (JsonPairConst pair : document["shift"].as<JsonObjectConst>()) shifts.push_back({pair.key().c_str(), pair.value().as<int>()});
+  if (!schooldays::build(table, document["from"] | "", document["days"] | "", shifts)) { Serial.printf("SCHOOL days %s refused\n", path.c_str()); return false; }
+  version = String(document["version"] | "");
+  return true;
+}
+
+void loadSchoolDays() {
+  schoolReasonDay = -2;
+  if (!sdReady || !readSchoolDays(kSchoolDaysFile, schoolDays, schoolDaysVersion)) return;
+  Serial.printf("SCHOOL days %s, %u days, %u earlier\n", schoolDaysVersion.c_str(),
+                static_cast<unsigned>(schoolDays.days.size()), static_cast<unsigned>(schoolDays.shifts.size()));
+}
+
+// Why `day` is off, or a ped day: the parent's words from the table, in the screen's language when there.
+// Read from the card once a day (and after a new table or a language change), not on every frame.
+String schoolReason(long day) {
+  if (day == schoolReasonDay && schoolReasonFrench == frenchUi) return schoolReasonText;
+  schoolReasonDay = day; schoolReasonFrench = frenchUi; schoolReasonText = "";
+  if (!sdReady || schoolDays.empty() || !schoolDays.kind(day)) return "";
+  File file = SD.open(kSchoolDaysFile, FILE_READ);
+  if (!file) return "";
+  JsonDocument filter; filter["why"][0] = true;
+  JsonDocument document;
+  const DeserializationError error = deserializeJson(document, file, DeserializationOption::Filter(filter));
+  file.close();
+  if (error) return "";
+  const char *language = frenchUi ? "fr" : "en", *other = frenchUi ? "en" : "fr";
+  for (JsonObjectConst reason : document["why"].as<JsonArrayConst>()) {
+    if (day < schooldays::parseDate(reason["from"] | "") || day > schooldays::parseDate(reason["to"] | "")) continue;
+    const char *text = reason[language] | "";
+    schoolReasonText = *text ? text : (reason[other] | "");
+    break;
+  }
+  return schoolReasonText;
+}
+
+// On the network task: the table, whole, every time briefs are checked. A device with none gets a 404 and keeps
+// whatever its card has.
+// Only a whole valid table replaces the card's, and only when its version changed (no card write every 30 min).
+void fetchSchoolDays() {
+  const String fresh = String(kSchoolDaysFile) + ".new";
+  if (!downloadToCard("/api/device/school-days", fresh, 0)) return;
+  schooldays::Table table; String version, current;
+  if (!readSchoolDays(fresh, table, version)) { SD.remove(fresh); return; }
+  { schooldays::Table old; readSchoolDays(kSchoolDaysFile, old, current); }
+  if (version.length() && version == current) { SD.remove(fresh); return; }
+  SD.remove(kSchoolDaysFile);
+  if (SD.rename(fresh, kSchoolDaysFile)) { schoolDaysReload = true; Serial.printf("SCHOOL days %s saved\n", version.c_str()); }
+}
+
 // On the network task, while on Wi-Fi with nothing playing: today's and tomorrow's briefs onto the card.
 bool downloadToCard(const String &path, const String &file, int expectedBytes) {
   vTaskDelay(pdMS_TO_TICKS(250));  // between handshakes, as above
@@ -5759,6 +5891,7 @@ void serviceMorningDownload() {
   // pause lets core 0's idle task run, or the two back to back starve the watchdog (runtime emulator, watchdog
   // and charge-normal). Every 30 minutes, so the second costs nothing.
   vTaskDelay(pdMS_TO_TICKS(1000));
+  fetchSchoolDays();
   String response; int status = 0;
   requestJson("/api/device/morning", "GET", "", response, status);
   if (status != 200) { if (status != 404) Serial.printf("MORNING list status=%d\n", status); return; }
@@ -6652,6 +6785,7 @@ static void loopBody() {
   M5Cardputer.update();
   if (M5Cardputer.BtnA.isPressed()) lastUserInputAt = millis();
   if (morningReload) { morningReload = false; loadMorningBrief(); renderDirty = true; }
+  if (schoolDaysReload) { schoolDaysReload = false; loadSchoolDays(); renderDirty = true; }
   serviceClockTrust(); serviceNightCheckAwake(); judgePlaceScan(); servicePlaceSave(); serviceBrightnessLog(); sampleBattery(); handleKeyboard(); serviceRemote(); serviceFoxFinding(); serviceClockApps();
   if (ringingNow() != Ringing::None && M5Cardputer.BtnA.wasClicked()) {
     if (clockapps::reached(millis(), ringKeysFrom)) dismissRinging(true);

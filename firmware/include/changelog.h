@@ -9,6 +9,7 @@ struct SupaChatChangelogEntry {
 // Canonical on-device release notes. The emulator reads this file directly so
 // its Changelog screen cannot silently drift from the firmware.
 constexpr SupaChatChangelogEntry kSupaChatChangelog[] = {
+  {"v0.71", {"Smart alarms: SCHOOL days", "Enter twice on MON-FRI", "Quiet on days off, early", "for trips, from the calendar"}, 4},
   {"v0.70", {"R/C drives the ACEBOTT car", "Arrows drive, A D slide", "1-5 speed, Space horn"}, 3},
   {"v0.69", {"Morning report: your own dates", "Tests, school days, events", "No sound yet: text + Wi-Fi note"}, 3},
   {"v0.68", {"BRIGHT: five screen levels", "PLACES: knows where it is", "Save a place, add a part"}, 3},

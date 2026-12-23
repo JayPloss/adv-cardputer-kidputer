@@ -350,11 +350,11 @@ MAX_EVENTS = 8      # a brief stays under MAX_BRIEF_BYTES with this many full-le
 MAX_TITLE = 60
 
 
-def fetch_calendar(source, date, attempts=3, wait_s=20):
-    """The hub's calendar view for one day, from a URL (the hub) or a saved file (tests, dry runs)."""
+def fetch_calendar(source, date, attempts=3, wait_s=20, to=None):
+    """The hub's calendar view from date to `to` (default: that day), from a URL (the hub) or a saved file."""
     if not re.match(r"https?://", source):
         return json.loads(Path(source).read_text(encoding="utf-8"))
-    query = urllib.parse.urlencode({"from": date.isoformat(), "to": date.isoformat()})
+    query = urllib.parse.urlencode({"from": date.isoformat(), "to": (to or date).isoformat()})
     url = f"{source.rstrip('/')}/api/calendar/view?{query}"
     last = None
     for attempt in range(attempts):
@@ -409,6 +409,95 @@ def calendar_events(view, owner, date, names=()):
         seen.add((time, title))
         events.append({"time": time, "fr": title, "en": title})
     return sorted(events, key=lambda e: (e["time"] == "", e["time"]))
+
+
+# ---------------------------------------------------------------- school days (smart alarms)
+# docs/smart-alarms.md. One letter a day from today for SCHOOL_DAYS days: S school, G no class but the day
+# starts on time (a ped day at the service de garde), N no school, W weekend. A SCHOOL alarm on the device
+# rings on S and G and stays quiet on N and W; a timed entry before the kid's school_start moves it earlier.
+
+SCHOOL_DAYS = 366
+MAX_SHIFT = 180
+MAX_REASON = 60
+NO_SCHOOL = re.compile(r"journee pedagogique|\bpedago|\bconge\b|ecole fermee|pas d.ecole|pas de classe|no school|"
+                       r"school closed|\brelache\b|vacances|\bferie\b|tempete|fermeture", re.IGNORECASE)
+DAYCARE = re.compile(r"service de garde|\bgarde\b|daycare", re.IGNORECASE)
+# Entries about a day off, not on it: a registration deadline weeks before a ped day.
+ABOUT_A_DAY = re.compile(r"inscri|deadline|date limite|dernier jour|registration|survey|sondage|rappel|reminder",
+                         re.IGNORECASE)
+
+
+def plain(text):
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", text or "") if unicodedata.category(c) != "Mn").lower()
+
+
+def school_days(view, owner, today, school_start=None, days=SCHOOL_DAYS, names=()):
+    """The kid's school-day table from the calendar view: {"from", "days", "shift", "why"} (Table JSON)."""
+    letters = ["W" if (today + dt.timedelta(n)).weekday() >= 5 else "S" for n in range(days)]
+    reasons, earliest = {}, {}
+    for entry in view.get("entries", []):
+        if entry.get("layer") != "kids" or entry.get("owner") != owner:
+            continue
+        title = entry.get("title") or ""
+        words = plain(title)
+        if ABOUT_A_DAY.search(words):
+            continue
+        dates = [d for d in (entry.get("dates") or [entry.get("startDate")]) if d]
+        if NO_SCHOOL.search(words):
+            letter = "G" if DAYCARE.search(words) else "N"
+            shown = kid_title(title, [owner, *names])[:MAX_REASON]
+            for text in dates:
+                try:
+                    day = dt.date.fromisoformat(text)
+                except ValueError:
+                    continue
+                n = (day - today).days
+                if 0 <= n < days and day.weekday() < 5:
+                    # N wins over G: a congé that day is a day off, whatever else is on.
+                    if letters[n] != "N":
+                        letters[n] = letter
+                    reasons.setdefault(n, shown)
+            continue
+        start = entry.get("start") or ""
+        if school_start and not entry.get("allDay") and len(start) >= 16:
+            try:
+                day = dt.date.fromisoformat(start[:10])
+            except ValueError:
+                continue
+            n = (day - today).days
+            at = start[11:16]
+            if 0 <= n < days and re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", at) and at < school_start:
+                earliest[n] = min(earliest.get(n, at), at)
+    shift = {}
+    if school_start:
+        sh, sm = map(int, school_start.split(":"))
+        for n, at in earliest.items():
+            if letters[n] in "SG":
+                h, m = map(int, at.split(":"))
+                shift[(today + dt.timedelta(n)).isoformat()] = min(MAX_SHIFT, sh * 60 + sm - h * 60 - m)
+    # Runs of days with the same reason make one line ("Congé des Fêtes", Dec 23 to Jan 5).
+    why = []
+    for n in sorted(reasons):
+        day = (today + dt.timedelta(n)).isoformat()
+        if why and why[-1]["fr"] == reasons[n] and why[-1]["_n"] == n - 1:
+            why[-1]["to"], why[-1]["_n"] = day, n
+        elif why and why[-1]["fr"] == reasons[n] and all(letters[k] == "W" for k in range(why[-1]["_n"] + 1, n)):
+            why[-1]["to"], why[-1]["_n"] = day, n
+        else:
+            why.append({"from": day, "to": day, "fr": reasons[n], "en": "", "_n": n})
+    for reason in why:
+        del reason["_n"]
+    return {"from": today.isoformat(), "days": "".join(letters), "shift": shift, "why": why}
+
+
+def upload_school_days(base, token, user, table):
+    request = urllib.request.Request(f"{base}/api/hub/school-days/{urllib.parse.quote(user)}",
+                                     data=json.dumps(table, ensure_ascii=False).encode("utf-8"), method="PUT",
+                                     headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                                              "User-Agent": "kidputer-morning"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.load(response)
 
 
 # ---------------------------------------------------------------- the text
@@ -774,6 +863,34 @@ def main(argv=None):
             failures += 1
             detail = error.stderr.decode(errors="replace").strip() if isinstance(error, subprocess.CalledProcessError) else error
             print(f"{kid.get('user', '?')}: FAILED: {detail}", file=sys.stderr, flush=True)
+    # Smart alarms: each kid with a calendar gets a table of school days from today, uploaded beside the brief.
+    # Its own fetch over the whole range; a failure here leaves the device on the table it already has.
+    school_kids = [k for k in kids if k.get("calendar")]
+    if school_kids and calendar_source:
+        today = eastern_today()
+        try:
+            year_view = fetch_calendar(calendar_source, today, to=today + dt.timedelta(SCHOOL_DAYS - 1))
+        except (urllib.error.URLError, ValueError, OSError) as error:
+            year_view = None
+            failures += 1
+            print(f"school days: calendar unreadable, no table uploaded ({error})", file=sys.stderr, flush=True)
+        for kid in school_kids if year_view else []:
+            try:
+                table = school_days(year_view, kid["calendar"], today, kid.get("school_start"),
+                                    names=[kid.get("name"), kid.get("user"), kid.get("nickname")])
+                out_dir = out_root / kid["user"]
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "school-days.json").write_text(json.dumps(table, ensure_ascii=False, indent=1), encoding="utf-8")
+                off = sum(1 for letter in table["days"] if letter == "N")
+                line = f"{kid['user']}: school days {len(table['days'])}, {off} weekdays off, {len(table['shift'])} earlier"
+                if not kid.get("school_start"):
+                    line += " (no school_start: no earlier rings)"
+                if not args.dry_run:
+                    line += f", uploaded version {upload_school_days(base, token, kid['user'], table)['version']}"
+                print(line, flush=True)
+            except (urllib.error.URLError, ValueError, KeyError) as error:
+                failures += 1
+                print(f"{kid['user']}: school days FAILED: {error}", file=sys.stderr, flush=True)
     if not args.out and not args.dry_run:
         shutil.rmtree(out_root, ignore_errors=True)
     elif args.dry_run:

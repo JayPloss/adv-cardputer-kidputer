@@ -175,5 +175,48 @@ class Calendar(unittest.TestCase):
         Path(f.name).unlink()
 
 
+
+class SchoolDays(unittest.TestCase):
+    """Smart alarms' table from the calendar view (docs/smart-alarms.md)."""
+    MON = dt.date(2026, 12, 21)
+
+    def view(self, *entries):
+        return {"entries": [{"layer": "kids", "owner": "Albert", "allDay": True, **e} for e in entries]}
+
+    def test_week(self):
+        v = self.view(
+            {"title": "Albert - journee pedagogique - service de garde", "dates": ["2026-12-23"]},
+            {"title": "Congé des Fêtes — école fermée", "dates": ["2026-12-24", "2026-12-25", "2026-12-26", "2026-12-27", "2026-12-28"]},
+            {"title": "Dernier jour: inscription a la journee pedagogique du 9 mars", "dates": ["2026-12-22"]},
+            {"title": "Albert: sortie (autobus 7h15)", "allDay": False, "start": "2026-12-22T07:15:00", "dates": ["2026-12-22"]},
+            {"title": "Albert: piano", "allDay": False, "start": "2026-12-21T16:00:00", "dates": ["2026-12-21"]},
+            {"title": "Journée pédagogique", "owner": "Julien", "dates": ["2026-12-21"]},
+        )
+        t = mb.school_days(v, "Albert", self.MON, "08:00", days=10, names=["Albert"])
+        self.assertEqual(t["from"], "2026-12-21")
+        self.assertEqual(t["days"], "SSGNNWWNSS", "a deadline about a ped day is not one; Julien's entries aren't Albert's")
+        self.assertEqual(t["shift"], {"2026-12-22": 45}, "a 7:15 trip, school at 8:00; 16:00 piano moves nothing")
+        self.assertEqual(t["why"], [
+            {"from": "2026-12-23", "to": "2026-12-23", "fr": "Journee pedagogique - service de garde", "en": ""},
+            {"from": "2026-12-24", "to": "2026-12-28", "fr": "Congé des Fêtes — école fermée", "en": ""},
+        ], "one line for the break, across its weekend")
+
+    def test_no_school_start_no_shift_and_caps(self):
+        v = self.view({"title": "Tournoi", "allDay": False, "start": "2026-12-21T04:00:00", "dates": ["2026-12-21"]})
+        self.assertEqual(mb.school_days(v, "Albert", self.MON, None, days=3)["shift"], {})
+        self.assertEqual(mb.school_days(v, "Albert", self.MON, "08:00", days=3)["shift"], {"2026-12-21": 180})
+
+    def test_congé_beats_daycare_and_reason_is_cut(self):
+        v = self.view({"title": "Conge " + "x" * 80, "dates": ["2026-12-21"]},
+                      {"title": "Journée pédagogique, service de garde", "dates": ["2026-12-21", "2026-12-22"]})
+        t = mb.school_days(v, "Albert", self.MON, None, days=3)
+        self.assertEqual(t["days"], "NGS")
+        self.assertLessEqual(len(t["why"][0]["fr"]), 60)
+
+    def test_full_year_fits_the_server_limit(self):
+        t = mb.school_days({"entries": []}, "Albert", self.MON, None)
+        self.assertEqual(len(t["days"]), 366)
+        self.assertLess(len(json.dumps({"version": "00000000", **t}).encode()), 12 * 1024)
+
 if __name__ == "__main__":
     unittest.main()

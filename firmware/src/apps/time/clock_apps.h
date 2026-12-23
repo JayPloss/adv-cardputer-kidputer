@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <initializer_list>
 
+#include "school_days.h"
+
 // Timer, screen time, alarm and stopwatch: the arithmetic only, with no hardware, so a host test
 // can run it (firmware/tools/clock-apps-test.cpp). Times are millis() values; every comparison is
 // a signed difference, so the 49-day wrap of millis() changes nothing.
@@ -66,6 +68,9 @@ struct ScreenTime {
 
 // Alarms. Each has a time and two switches: weekdays (Monday to Friday) and weekends. Both on is
 // every day; both off is an alarm that doesn't ring. Weekdays as in struct tm, 0 Sunday.
+// Since v0.71 the weekday switch has a third state, SCHOOL: Monday to Friday by the kid's school days
+// (schooldays::Table, docs/smart-alarms.md), quiet on days off and earlier before an early event.
+// Days are civil day numbers (schooldays::civilDay); `today` is the wall clock's.
 constexpr uint8_t kMaxAlarms = 4;
 constexpr uint32_t kSnoozeMs = 5 * 60000u;
 
@@ -74,17 +79,31 @@ struct AlarmEntry {
   uint8_t minute = 0;
   bool weekdays = true;
   bool weekends = false;
+  bool school = false;     // with weekdays: rings by the school days instead of every Monday to Friday
   int32_t lastFired = -1;  // The minute it last rang, so one minute rings once.
 
   bool on() const { return weekdays || weekends; }
   bool dayMatches(int weekday) const { return weekday == 0 || weekday == 6 ? weekends : weekdays; }
+  // The minute of the day it rings on `day`, or -1 if it doesn't ring that day.
+  int ringMinute(long day, int weekday, const schooldays::Table *table) const {
+    const int at = hour * 60 + minute;
+    if (weekday == 0 || weekday == 6) return weekends ? at : -1;
+    if (!weekdays) return -1;
+    if (!school || !table) return at;
+    uint8_t earlier = 0;
+    if (!table->rings(day, weekday, &earlier)) return -1;
+    return at > earlier ? at - earlier : 0;
+  }
   // Minutes from this moment to its next ring, or -1 if it is off. The minute itself counts as rung.
-  int32_t minutesUntil(int weekday, int hour24, int minute24) const {
+  // Looks 80 days ahead: a SCHOOL alarm can be quiet through a whole summer.
+  int32_t minutesUntil(int weekday, int hour24, int minute24, long today = 0, const schooldays::Table *table = nullptr) const {
     if (!on()) return -1;
-    const int now = hour24 * 60 + minute24, at = hour * 60 + minute;
-    for (int day = 0; day < 8; day++) {
+    const int now = hour24 * 60 + minute24;
+    for (int day = 0; day < 80; day++) {
+      const int at = ringMinute(today + day, (weekday + day) % 7, table);
+      if (at < 0) continue;
       const int32_t ahead = day * 1440 + at - now;
-      if (ahead > 0 && dayMatches((weekday + day) % 7)) return ahead;
+      if (ahead > 0) return ahead;
     }
     return -1;
   }
@@ -99,12 +118,12 @@ struct Alarms {
 
   static int32_t minuteKey(int yearDay, int hour, int minute) { return (yearDay * 24 + hour) * 60 + minute; }
   // Called with the wall clock when it is known. Every alarm due this minute is marked rung; true if any was.
-  bool due(int weekday, int yearDay, int hour24, int minute24) {
+  bool due(int weekday, int yearDay, int hour24, int minute24, long today = 0, const schooldays::Table *table = nullptr) {
     const int32_t key = minuteKey(yearDay, hour24, minute24);
     bool any = false;
     for (int index = count - 1; index >= 0; index--) {
       AlarmEntry &entry = entries[index];
-      if (!entry.on() || entry.hour != hour24 || entry.minute != minute24 || !entry.dayMatches(weekday) || entry.lastFired == key) continue;
+      if (!entry.on() || entry.ringMinute(today, weekday, table) != hour24 * 60 + minute24 || entry.lastFired == key) continue;
       entry.lastFired = key; ringing = static_cast<int8_t>(index); any = true;
     }
     if (any) snoozed = false;
@@ -128,22 +147,22 @@ struct Alarms {
     snoozed = false; return true;
   }
   // Minutes to the next ring of any alarm, or -1 if none will ring; which one in *next. Snooze is not counted.
-  int32_t minutesUntil(int weekday, int hour24, int minute24, int *next = nullptr) const {
+  int32_t minutesUntil(int weekday, int hour24, int minute24, int *next = nullptr, long today = 0, const schooldays::Table *table = nullptr) const {
     int32_t best = -1;
     for (int index = 0; index < count; index++) {
-      const int32_t ahead = entries[index].minutesUntil(weekday, hour24, minute24);
+      const int32_t ahead = entries[index].minutesUntil(weekday, hour24, minute24, today, table);
       if (ahead >= 0 && (best < 0 || ahead < best)) { best = ahead; if (next) *next = index; }
     }
     return best;
   }
-  // Kept in NVS as the count, then hour, minute and switches (bit 0 weekdays, bit 1 weekends) for each.
+  // Kept in NVS as the count, then hour, minute and switches (bit 0 weekdays, bit 1 weekends, bit 2 school) for each.
   static constexpr int kPackedBytes = 1 + 3 * kMaxAlarms;
   int pack(uint8_t *out) const {
     out[0] = count;
     for (int index = 0; index < count; index++) {
       const AlarmEntry &entry = entries[index];
       out[1 + 3 * index] = entry.hour; out[2 + 3 * index] = entry.minute;
-      out[3 + 3 * index] = static_cast<uint8_t>((entry.weekdays ? 1 : 0) | (entry.weekends ? 2 : 0));
+      out[3 + 3 * index] = static_cast<uint8_t>((entry.weekdays ? 1 : 0) | (entry.weekends ? 2 : 0) | (entry.weekdays && entry.school ? 4 : 0));
     }
     return 1 + 3 * count;
   }
@@ -153,9 +172,10 @@ struct Alarms {
     if (length < 1 || in[0] > kMaxAlarms || length < 1 + 3 * in[0]) return false;
     for (int index = 0; index < in[0]; index++) {
       const uint8_t hour = in[1 + 3 * index], minute = in[2 + 3 * index], days = in[3 + 3 * index];
-      if (hour > 23 || minute > 59 || days > 3) { count = 0; return false; }
+      if (hour > 23 || minute > 59 || days > 7) { count = 0; return false; }
       AlarmEntry &entry = entries[count++];
       entry = AlarmEntry{}; entry.hour = hour; entry.minute = minute; entry.weekdays = days & 1; entry.weekends = days & 2;
+      entry.school = (days & 4) && entry.weekdays;
     }
     return true;
   }

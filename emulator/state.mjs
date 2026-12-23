@@ -3,6 +3,7 @@ export const homeApps = ['SUPACHAT','MUSIC','BOOKS','R/C','TIMER','ALARM','CLOCK
 const clockScreens = ['timer','alarm','clock','screen-time','stopwatch'];
 const settingsScreens = ['networks','password','volume','status','language','charging-confirm','changelog','brightness','places'];
 export const changelog = [
+  {version:'v0.71',lines:['Smart alarms: SCHOOL days','Enter twice on MON-FRI','Quiet on days off, early','for trips, from the calendar']},
   {version:'v0.70',lines:['R/C drives the ACEBOTT car','Arrows drive, A D slide','1-5 speed, Space horn']},
   {version:'v0.69',lines:['Morning report: your own dates','Tests, school days, events','No sound yet: text + Wi-Fi note']},
   {version:'v0.68',lines:['BRIGHT: five screen levels','PLACES: knows where it is','Save a place, add a part']},

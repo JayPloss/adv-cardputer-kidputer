@@ -82,3 +82,8 @@ Each item says where it came from. Add to this list; don't delete from it unless
 
 - **Keys held to drive are positions, not words.** The arrows drive and spin, A and D slide left and right: a pair beside each other, read by where they sit, so the first-letter rule above doesn't apply to them (the hint says `A D SLIDE` / `A D COTE`). The horn is Space, not H (KLAXON in French). Left drives here, so the hint names MENU for back, as the text screens do (2026-12-16).
 - **Status at x2, keys at x1.** Car name, READY or DRIVING, speed and the distance ahead are read at a glance while driving (x2); the two hint lines are x1. The French hint line is 38 of 39 characters: a longer word needs a page of its own, not smaller type (runtime emulator `rc-fr`).
+
+## Smart alarms (v0.71)
+
+- **A new alarm option became a third state of an existing switch, not a fifth column.** The row holds four columns (above), so SCHOOL is MON-FRI's third state, cyan instead of green, and the line above the keys names the state while the cursor is on it (`ENTER AGAIN: SCHOOL DAYS ONLY`, then `SCHOOL DAYS, FROM THE CALENDAR`). A switch with a hidden third state must say so on that line, or nobody finds it.
+- **A parent's words on a x1 line are cut with `~`, never mid-word without a mark.** Calendar titles run to 60 characters; the big clock's note holds 39 (`school-days-fr`, "DEMAIN: Journée pédagogique, service d~", 2026-12-23). AGENDA shows the whole title.

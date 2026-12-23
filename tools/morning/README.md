@@ -18,11 +18,20 @@ Cardputer fetches it (contract: `docs/morning-overview.md`). Per kid and date:
 Python 3 standard library only, plus `piper` (`~/.local/bin/piper`), voices in
 `~/.local/share/piper-voices`, `ffmpeg` and `ffprobe`.
 
+## School days (smart alarms, v0.71)
+
+For each kid with a `calendar`, the same run reads the hub's view from today over 366 days and uploads a table of
+school days (`PUT /api/hub/school-days/<user>`): school, ped day with daycare, no school, weekend, and how many
+minutes earlier a day's first timed entry before `school_start` moves the alarm. Rules and JSON:
+`docs/smart-alarms.md`. A dry run writes it to `<out>/<user>/school-days.json`. The hub unreadable: no table
+that night, and the devices keep the one they have.
+
 ## Config
 
 `~/.config/kidputer/morning.json` (copy `morning.example.json`): per kid the SupaChat device user, the
 first name for the greeting and the town's coordinates; optionally `calendar`, the kid's owner name in the
 hub's calendar view (`Julien`, `Albert`), and `nickname`, another name to strip from the front of titles.
+`school_start` (`"08:00"`), when set, lets a timed entry before it move that kid's SCHOOL alarms earlier.
 `calendar_url` is the Ben hub's tailnet address (kept out of this public repo). `--calendar <url or file>`
 overrides it; a file is a saved `/api/calendar/view` answer, for dry runs.
 
