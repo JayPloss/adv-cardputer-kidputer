@@ -87,3 +87,10 @@ Each item says where it came from. Add to this list; don't delete from it unless
 
 - **A new alarm option became a third state of an existing switch, not a fifth column.** The row holds four columns (above), so SCHOOL is MON-FRI's third state, cyan instead of green, and the line above the keys names the state while the cursor is on it (`ENTER AGAIN: SCHOOL DAYS ONLY`, then `SCHOOL DAYS, FROM THE CALENDAR`). A switch with a hidden third state must say so on that line, or nobody finds it.
 - **A parent's words on a x1 line are cut with `~`, never mid-word without a mark.** Calendar titles run to 60 characters; the big clock's note holds 39 (`school-days-fr`, "DEMAIN: Journée pédagogique, service d~", 2026-12-23). AGENDA shows the whole title.
+
+## MUSIC's two choices (v0.72)
+
+- **A screen of lists is replaced by choices, not shrunk.** Jay on MUSIC's x1 list (2026-12-24): "looking at tiny little lines is not a very pleasant thing to do". MUSIC is now two tiles at x2 the width of the screen (PLAY LIKED, SURPRISE ME; the longest, CHANSONS AIMÉES, is 15 letters, 180 px) and the lists one x1 row below them. A choice a kid makes every time gets a tile; what is used rarely gets a line.
+- **An answer to a song is a tile with its key under the word.** SURPRISE ME's LIKE and SKIP are HOME-sized tiles with ENTER and RIGHT (DROITE) at x1 inside them; liked turns the tile yellow (LIKED / AIMÉE), so the answer shows where it was given. Space pauses, since Enter likes here.
+- **Failure texts reach new screens in English.** The offline MUSIQUE said NO WIFI on a French build (runtime emulator `music-vibe-fr`, 2026-12-24): the library's texts had no French lines in `failureText`. They all have one now; a new one needs its line there.
+- **Nothing that needs a socket can run beside a playing stream.** Free heap sits near 15 K with a song streaming, under `os.h`'s 16 K floor, so the library's allocations are refused; a like tried then failed, and the failed try marked the server down for a minute, so the next list said NO SERVER (`music-vibe`). Likes wait and go between songs; choosing a new mood stops the song before fetching.

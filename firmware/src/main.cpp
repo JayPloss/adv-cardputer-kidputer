@@ -86,11 +86,23 @@ const char *failureText(const char *english) {
       {"NOT AN MP3", "PAS UN MP3"},
       {"MP2, NOT MP3", "MP2, PAS UN MP3"},
       {"8-12 KHZ MP3: UNSUPPORTED", "MP3 8-12 KHZ: NON LU"},
+      // v0.72: MUSIQUE's choices show these on a French device (they came out in English).
+      {"NO WIFI", "PAS DE WI-FI"},
+      {"NO SERVER", "PAS DE SERVEUR"},
+      {"SERVER ERROR", "ERREUR DU SERVEUR"},
+      {"SERVER NOT SET UP", "SERVEUR NON CONFIGURE"},
+      {"OUT OF MEMORY", "MEMOIRE PLEINE"},
+      {"NO CONNECTION", "PAS DE CONNEXION"},
+      {"BAD REPLY", "REPONSE ILLISIBLE"},
+      {"LOGIN REFUSED", "CONNEXION REFUSEE"},
+      {"STREAM STALLED", "LECTURE BLOQUEE"},
+      {"FILE NOT FOUND", "FICHIER INTROUVABLE"},
+      {"NOT ON CARD", "PAS SUR LA CARTE"},
   };
   if (frenchUi) for (const auto &pair : kFrench) if (!strcmp(english, pair[0])) return pair[1];
   return english;
 }
-constexpr char kFirmwareVersion[] = "v0.70";
+constexpr char kFirmwareVersion[] = "v0.72";
 // The author of the device's own notes to its owner: no account has this id.
 constexpr char kNoticeAuthor[] = "kidputer";
 // Lyrics show only when asked for: L (lyrics) in English, P (paroles) in French, turns them on and off; remembered.
@@ -3428,7 +3440,19 @@ uint32_t homeBumpAt = 0;
 int homeBumpDirection = 0;
 String homeNotice;
 
-enum class LibraryView : uint8_t { MusicRoot, CardAlbums, Albums, Tracks, Liked, SearchResults };
+// MUSIC opens on two choices of mood, PLAY LIKED and SURPRISE ME (Jay, 2026-12-24); the lists and the search
+// are one level down, under MORE (MusicMore).
+enum class LibraryView : uint8_t { MusicRoot, MusicMore, CardAlbums, Albums, Tracks, Liked, SearchResults };
+// Where the songs playing came from: a list under MORE, the kid's liked songs, or Surprise me. Liked and
+// Surprise ask the library for their songs; a voice request or a recommender can become one more source.
+enum class PlaySource : uint8_t { List, Liked, Surprise };
+PlaySource playSource = PlaySource::List;
+PlaySource vibeWanted = PlaySource::List;  // Liked or Surprise chosen, its songs on their way
+bool vibeRefill = false;                   // the batch playing ran out: the next one is on its way
+bool vibeFromCard = false;                 // Play liked with no server: the owner's songs on the card
+String vibeNotice;                         // why a choice didn't start, on the MUSIC screen
+String tasteLogPending;                    // likes and skips waiting for the card (serviceTasteLog)
+constexpr int kVibeChoices = 3;            // PLAY LIKED, SURPRISE ME, MORE
 library::Collection libraryCollection = library::Collection::Music;
 LibraryView libraryView = LibraryView::MusicRoot;
 std::vector<library::Item> libraryItems;
@@ -3516,7 +3540,40 @@ String utf8From(const String &text, int characters) {
   return text.substring(at);
 }
 
+// MUSIC: two big choices at Font0 x2, as HOME's tiles, and the lists one slim row below (Jay, 2026-12-24:
+// "looking at tiny little lines is not a very pleasant thing to do").
+void drawMusicVibe() {
+  auto &display = uiCanvas; display.fillScreen(TFT_BLACK); drawHeader(uiText("MUSIC", "MUSIQUE"));
+  const char *labels[2] = {uiText("PLAY LIKED", "CHANSONS AIMÉES"), uiText("SURPRISE ME", "SURPRENDS-MOI")};
+  const bool playing = media::active() && queueCollection == library::Collection::Music;
+  for (int choice = 0; choice < 2; choice++) {
+    const int y = 23 + choice * 36; const bool selected = librarySelection == choice;
+    const uint16_t paper = selected ? TFT_GREEN : TFT_DARKGREY, ink = selected ? TFT_BLACK : TFT_WHITE;
+    display.fillRoundRect(3, y, 234, 32, 4, paper);
+    display.setTextSize(2); display.setTextColor(ink, paper);
+    const String label = labels[choice];
+    display.setCursor(120 - static_cast<int>(utf8CharacterCount(label)) * 6, y + 9); printFont0Text(label);
+    // The choice playing now has a play mark.
+    if (playing && playSource == (choice == 0 ? PlaySource::Liked : PlaySource::Surprise)) display.fillTriangle(10, y + 10, 10, y + 22, 18, y + 16, ink);
+  }
+  display.setTextSize(1);
+  const bool moreSelected = librarySelection == 2;
+  display.fillRoundRect(3, 95, 234, 13, 3, moreSelected ? TFT_GREEN : TFT_BLACK);
+  display.setTextColor(moreSelected ? TFT_BLACK : TFT_DARKGREY, moreSelected ? TFT_GREEN : TFT_BLACK);
+  display.setCursor(7, 98); display.print(uiText("MORE: LISTS AND SEARCH", "PLUS: LISTES ET RECHERCHE"));
+  // One line: songs being found, why a choice didn't start, or what is playing.
+  display.setCursor(6, 112);
+  const auto *item = nowPlayingItem();
+  if (vibeWanted != PlaySource::List) { display.setTextColor(TFT_YELLOW, TFT_BLACK); display.print(uiText("FINDING SONGS...", "JE CHERCHE DES CHANSONS...")); }
+  else if (vibeNotice.length()) { display.setTextColor(TFT_RED, TFT_BLACK); printFont0Text(utf8Head(vibeNotice, 38)); }
+  else if (playing && item) { display.setTextColor(TFT_YELLOW, TFT_BLACK); printFont0Text(utf8Head(item->title, 38)); }
+  display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(6, 123);
+  if (playing) display.print(uiText("ENTER CHOOSE   RIGHT NOW PLAYING", "ENTER CHOISIR  DROITE EN LECTURE"));
+  else display.print(uiText("UP/DOWN MOVE   ENTER CHOOSE", "HAUT/BAS BOUGER  ENTER CHOISIR"));
+}
+
 void drawLibrary() {
+  if (libraryView == LibraryView::MusicRoot) { drawMusicVibe(); return; }
   auto &display = uiCanvas; display.fillScreen(TFT_BLACK); drawHeader(utf8Head(libraryTitle, 16).c_str());
   const auto status = library::status();
   if (status == library::Status::Loading) {
@@ -3635,7 +3692,53 @@ void wrapLyric(const String &text, String rows[kLyricRows]) {
 
 String playModesText();
 
+// Surprise me: a song the kid hasn't liked yet, and two answers as big as HOME's tiles: like it (Enter),
+// or skip it (Right). A like puts it in the kid's liked songs, on the server, for PLAY LIKED.
+void drawSurprise() {
+  auto &display = uiCanvas; display.fillScreen(TFT_BLACK); drawHeader(uiText("SURPRISE ME", "SURPRENDS-MOI"));
+  const auto *item = nowPlayingItem();
+  if (!item) return;
+  const auto state = media::state();
+  const uint32_t position = media::positionSeconds();
+  const uint32_t duration = item->seconds ? item->seconds : media::durationSeconds();
+  // The song's name at x2, read at a glance; a longer one is cut with "~", never shrunk.
+  display.setTextSize(2); display.setTextColor(TFT_WHITE, TFT_BLACK); display.setCursor(6, 24);
+  printFont0Text(utf8CharacterCount(item->title) > 19 ? utf8Head(item->title, 18) + "~" : item->title);
+  display.setTextSize(1); display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(6, 42); printFont0Text(utf8Head(item->detail, 38));
+  display.drawRoundRect(6, 53, 228, 6, 2, TFT_DARKGREY);
+  if (duration) display.fillRoundRect(7, 54, std::min<uint64_t>(226, 226ULL * position / duration), 4, 1, TFT_GREEN);
+  display.setCursor(6, 63);
+  if (vibeRefill) { display.setTextColor(TFT_YELLOW, TFT_BLACK); display.print(uiText("FINDING SONGS...", "JE CHERCHE...")); }
+  else if (vibeNotice.length()) { display.setTextColor(TFT_RED, TFT_BLACK); printFont0Text(utf8Head(vibeNotice, 30)); }
+  else if (state == media::State::Failed) { display.setTextColor(TFT_RED, TFT_BLACK); display.print(failureText(media::failure())); }
+  else {
+    display.setTextColor(TFT_YELLOW, TFT_BLACK);
+    display.print(state == media::State::Connecting ? uiText("BUFFERING", "CHARGEMENT") : state == media::State::Paused ? uiText("PAUSED", "EN PAUSE") : state == media::State::Playing ? uiText("PLAYING", "LECTURE") : uiText("STOPPED", "ARRET"));
+  }
+  if (sleepTimer.on) {
+    display.setCursor(102, 63); display.setTextColor(TFT_CYAN, TFT_BLACK);
+    display.print(uiText("SLEEP ", "DODO ")); display.print(clockText(sleepTimer.leftSeconds(millis())));
+  }
+  display.setCursor(190, 63); display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.printf("VOL %u", mediaLevel);
+  // Like turns yellow once liked (Enter again takes it back); skip stays grey.
+  for (int tile = 0; tile < 2; tile++) {
+    const int x = 6 + tile * 117, y = 76;
+    const bool liked = tile == 0 && item->liked;
+    const uint16_t paper = liked ? TFT_YELLOW : TFT_DARKGREY, ink = liked ? TFT_BLACK : TFT_WHITE;
+    display.fillRoundRect(x, y, 111, 36, 4, paper);
+    const String word = tile == 0 ? (liked ? uiText("LIKED", "AIMÉE") : uiText("LIKE", "J'AIME")) : uiText("SKIP", "PASSER");
+    const String key = tile == 0 ? "ENTER" : uiText("RIGHT", "DROITE");
+    display.setTextSize(2); display.setTextColor(ink, paper);
+    display.setCursor(x + (111 - static_cast<int>(utf8CharacterCount(word)) * 12) / 2, y + 5); printFont0Text(word);
+    display.setTextSize(1); display.setTextColor(liked ? TFT_BLACK : TFT_LIGHTGREY, paper);
+    display.setCursor(x + (111 - static_cast<int>(key.length()) * 6) / 2, y + 25); display.print(key);
+  }
+  display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(6, 123);
+  display.print(uiText("SPACE PAUSE  T TIMER  S STOP", "ESPACE PAUSE  T MINUTERIE  S STOP"));
+}
+
 void drawNowPlaying() {
+  if (playSource == PlaySource::Surprise && queueCollection == library::Collection::Music) { drawSurprise(); return; }
   auto &display = uiCanvas; display.fillScreen(TFT_BLACK); drawHeader(queueCollection == library::Collection::Books ? uiText("BOOKS", "LIVRES") : uiText("MUSIC", "MUSIQUE"));
   const auto *item = nowPlayingItem();
   if (!item) return;
@@ -3662,7 +3765,9 @@ void drawNowPlaying() {
     stateY = 24;
   } else {
     display.setTextColor(TFT_WHITE, TFT_BLACK); display.setCursor(6, 28); printFont0Text(utf8Head(item->title, 38));
-    display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(6, 42); printFont0Text(utf8Head(item->detail, 38));
+    display.setTextColor(TFT_DARKGREY, TFT_BLACK); display.setCursor(6, 42);
+    if (vibeFromCard && playSource == PlaySource::Liked && item->onCard) { display.setTextColor(TFT_CYAN, TFT_BLACK); display.print(uiText("NO SERVER: SONGS FROM YOUR CARD", "PAS DE SERVEUR: TA CARTE")); }
+    else printFont0Text(utf8Head(item->detail, 38));
     display.drawRoundRect(6, 60, 228, 8, 3, TFT_DARKGREY);
     if (duration) display.fillRoundRect(7, 61, std::min<uint64_t>(226, 226ULL * position / duration), 6, 2, TFT_GREEN);
     display.setTextColor(TFT_WHITE, TFT_BLACK); display.setCursor(6, 74); display.print(clockText(position));
@@ -5958,17 +6063,32 @@ void openLibraryList(LibraryView view, const String &title) {
   screenMode = ScreenMode::Library; renderDirty = true;
 }
 
-void openMusicRoot() {
-  libraryCollection = library::Collection::Music; libraryView = LibraryView::MusicRoot;
+void enterMusic(LibraryView view) {
+  libraryCollection = library::Collection::Music; libraryView = view;
   os::setMediaOwner(os::Owner::Music);
   startMediaTasks();
-  library::forget();
-  libraryTitle = uiText("MUSIC", "MUSIQUE"); libraryItems.clear(); librarySelection = 0;
+  // Surprise's next songs, asked for when the last one ended, still come.
+  if (!vibeRefill) library::forget();
+  vibeWanted = PlaySource::List; vibeNotice = "";
+  libraryItems.clear(); librarySelection = 0;
+  screenMode = ScreenMode::Library; renderDirty = true;
+}
+
+// MUSIC: PLAY LIKED, SURPRISE ME, MORE (drawMusicVibe). Opens on the choice playing, if one is.
+void openMusicRoot() {
+  enterMusic(LibraryView::MusicRoot);
+  libraryTitle = uiText("MUSIC", "MUSIQUE");
+  if (media::active() && queueCollection == library::Collection::Music && playSource == PlaySource::Surprise) librarySelection = 1;
+}
+
+// MORE: the lists and the search, as MUSIC was before v0.72.
+void openMusicMore() {
+  enterMusic(LibraryView::MusicMore);
+  libraryTitle = uiText("MORE", "PLUS");
   for (const char *label : {uiText("ON THE CARD", "SUR LA CARTE"), uiText("ALBUMS", "ALBUMS"), uiText("LIKED SONGS", "CHANSONS AIMEES"), uiText("SEARCH", "CHERCHER")}) {
     library::Item item; item.title = label; libraryItems.push_back(item);
   }
   if (media::active()) { library::Item item; item.title = uiText("NOW PLAYING", "EN LECTURE"); libraryItems.push_back(item); }
-  screenMode = ScreenMode::Library; renderDirty = true;
 }
 
 void openBooks() {
@@ -6043,9 +6163,12 @@ bool goBackFromApp() {
   // The overview's sound plays on if the kid leaves it: Enter on the screen stops it.
   if (screenMode == ScreenMode::Morning || screenMode == ScreenMode::Agenda) { screenMode = ScreenMode::Home; return true; }
   if (isSettingsScreen()) { leaveSettingsScreen(); return true; }
-  if (screenMode == ScreenMode::LibrarySearch) { openMusicRoot(); return true; }
+  if (screenMode == ScreenMode::LibrarySearch) { openMusicMore(); return true; }
   if (screenMode == ScreenMode::NowPlaying) {
-    if (queueCollection == library::Collection::Books) openBooks(); else openMusicRoot();
+    // Back to where the songs were chosen: MUSIC's two choices, or MORE's lists.
+    if (queueCollection == library::Collection::Books) openBooks();
+    else if (playSource == PlaySource::List) openMusicMore();
+    else openMusicRoot();
     return true;
   }
   if (screenMode != ScreenMode::Library) return false;
@@ -6056,12 +6179,20 @@ bool goBackFromApp() {
     libraryOffset = 0; openLibraryList(LibraryView::Albums, libraryCollection == library::Collection::Books ? uiText("BOOKS", "LIVRES") : uiText("ALBUMS", "ALBUMS"));
     library::requestAlbums(libraryCollection, 0);
   } else if (libraryView == LibraryView::MusicRoot || libraryCollection == library::Collection::Books) screenMode = ScreenMode::Home;
-  else openMusicRoot();
+  else if (libraryView == LibraryView::MusicMore) openMusicRoot();
+  else openMusicMore();
   return true;
 }
 
+void startVibe(PlaySource source);
 void openLibrarySelection() {
   if (libraryView == LibraryView::MusicRoot) {
+    if (librarySelection == 0) startVibe(PlaySource::Liked);
+    else if (librarySelection == 1) startVibe(PlaySource::Surprise);
+    else openMusicMore();
+    renderDirty = true; return;
+  }
+  if (libraryView == LibraryView::MusicMore) {
     if (librarySelection == 0) { libraryOffset = 0; openLibraryList(LibraryView::CardAlbums, uiText("ON THE CARD", "SUR LA CARTE")); library::requestCardAlbums(library::Collection::Music); }
     else if (librarySelection == 1) { radioOffWanted = false; libraryOffset = 0; openLibraryList(LibraryView::Albums, uiText("ALBUMS", "ALBUMS")); library::requestAlbums(library::Collection::Music, 0); }
     else if (librarySelection == 2) { radioOffWanted = false; openLibraryList(LibraryView::Liked, uiText("LIKED", "AIMEES")); library::requestLiked(); }
@@ -6087,6 +6218,7 @@ void openLibrarySelection() {
   }
   // A list becomes the play queue, so the next song follows on its own.
   stopMediaNow();
+  playSource = PlaySource::List; vibeFromCard = false;
   // Moved, not copied: a long book's list twice over doesn't fit next to the player.
   queueIndex = librarySelection; queueFolder = libraryFolder; queueCollection = libraryCollection;
   playingOwner = os::mediaOwner();
@@ -6127,6 +6259,117 @@ void moveQueue(int direction) {
   queueIndex = next; startQueuedTrack(0); savePlaceAtStart(); renderDirty = true;
 }
 
+// What the kid thought of each song in PLAY LIKED and SURPRISE ME: utc_s,action,mode,song id,title - artist,
+// with action like, unlike, skip or heard (played to the end). On the card (/supachat-music.csv) for the
+// music workers to learn the kid's taste from later; nothing reads it yet.
+void logTaste(const char *action, const library::Item &item) {
+  if (playSource == PlaySource::List || item.onCard || item.id.isEmpty() || tasteLogPending.length() > 2048) return;
+  String song = item.title + " - " + item.detail;
+  song.replace(",", " "); song.replace("\n", " ");
+  tasteLogPending += String(static_cast<long>(clockNowS())) + "," + action + "," + (playSource == PlaySource::Surprise ? "surprise" : "liked") + "," + item.id + "," + song + "\n";
+  Serial.printf("VIBE %s %s %s\n", action, item.id.c_str(), item.title.c_str());
+}
+
+// Written when the card is free: streamed songs don't read it, card songs and card sync do.
+void serviceTasteLog() {
+  static uint32_t triedAt = 0;
+  if (tasteLogPending.isEmpty() || !sdReady || library::cardSyncRunning() || millis() - triedAt < 5000) return;
+  triedAt = millis();
+  const auto *item = nowPlayingItem();
+  if (media::active() && item && item->onCard) return;
+  // No RAM for the file beside the stream: kept, and tried again next loop.
+  File log = SD.open("/supachat-music.csv", FILE_APPEND);
+  if (!log) return;
+  log.print(tasteLogPending); log.close();
+  tasteLogPending = "";
+}
+
+void shuffleSongs(std::vector<library::Item> &songs) {
+  for (int index = static_cast<int>(songs.size()) - 1; index > 0; index--) std::swap(songs[index], songs[esp_random() % (index + 1)]);
+}
+
+// PLAY LIKED or SURPRISE ME: the songs are asked for, and play as soon as they come (takeVibeSongs).
+// Choosing the one already playing just shows it.
+void startVibe(PlaySource source) {
+  if (media::active() && queueCollection == library::Collection::Music && playSource == source && nowPlayingItem()) {
+    screenMode = ScreenMode::NowPlaying; renderDirty = true; return;
+  }
+  // A new mood ends the song playing: its list can't be fetched beside a stream (os.h's floor), and the
+  // likes made during it go first.
+  stopMediaNow();
+  if (library::likesPending() && WiFi.status() == WL_CONNECTED) library::sendLikesNow(1500);
+  radioOffWanted = false; vibeNotice = ""; vibeRefill = false;
+  vibeWanted = source;
+  std::vector<library::Item>().swap(libraryItems);
+  if (source == PlaySource::Liked) library::requestLiked(library::kVibeBatch); else library::requestSurprise();
+  renderDirty = true;
+}
+
+// PLAY LIKED away from the server: the owner's own songs on the card, in any order, rather than nothing
+// (README, Design principles: off Wi-Fi is normal).
+bool playOwnCardSongs() {
+  const String folder = library::ownSongsFolder();
+  if (!sdReady || folder.isEmpty()) return false;
+  stopMediaNow();
+  std::vector<library::Item>().swap(playQueue);
+  library::Item first; first.onCard = true;
+  playQueue.push_back(first);
+  queueIndex = 0; queueFolder = folder; queueCollection = library::Collection::Music; playingOwner = os::mediaOwner();
+  playSource = PlaySource::Liked; vibeFromCard = true; queueEnded = false;
+  mediaStarting = true;
+  library::requestAdjacentTrack(folder, "", library::kRandomTrack);
+  adjacentWanted = true;
+  screenMode = ScreenMode::NowPlaying; renderDirty = true;
+  return true;
+}
+
+// The songs for PLAY LIKED (shuffled) or SURPRISE ME have come: they become the queue and the first plays.
+// Surprise's next batch replaces a finished one. A choice left before its songs came is dropped.
+void takeVibeSongs() {
+  const bool refill = vibeRefill;
+  const PlaySource source = refill ? playSource : vibeWanted;
+  vibeWanted = PlaySource::List; vibeRefill = false;
+  std::vector<library::Item> songs;
+  songs.swap(libraryItems);
+  if (refill) mediaStarting = false;
+  else if (!(screenMode == ScreenMode::Library && libraryView == LibraryView::MusicRoot)) return;
+  if (songs.empty()) {
+    vibeNotice = source == PlaySource::Liked ? uiText("NO LIKED SONGS YET: TRY SURPRISE ME", "PAS ENCORE D'AIMÉES: SURPRENDS-MOI") : uiText("NO NEW SONGS FOUND", "RIEN DE NOUVEAU");
+    return;
+  }
+  if (source == PlaySource::Liked) shuffleSongs(songs);
+  stopMediaNow();
+  std::vector<library::Item>().swap(playQueue);
+  // Copied on this task: the queue is the screen's. Left on the library task's allocations it counted
+  // against the media budget beside the stream, and a like then had no room for its socket (music-vibe).
+  playQueue.reserve(songs.size());
+  for (const auto &song : songs) if (song.id.length()) playQueue.push_back(song);
+  std::vector<library::Item>().swap(songs);
+  if (playQueue.empty()) { vibeNotice = failureText("OUT OF MEMORY"); renderDirty = true; return; }
+  queueIndex = 0; queueFolder = ""; queueCollection = library::Collection::Music; queueEnded = false;
+  if (!refill) playingOwner = os::mediaOwner();
+  playSource = source; vibeFromCard = false; vibeNotice = "";
+  startQueuedTrack(0);
+  if (!refill) screenMode = ScreenMode::NowPlaying;
+  renderDirty = true;
+}
+
+// The songs couldn't be had: PLAY LIKED falls back to the card, otherwise the reason shows.
+void vibeFailed() {
+  const bool refill = vibeRefill;
+  const PlaySource source = refill ? playSource : vibeWanted;
+  vibeWanted = PlaySource::List; vibeRefill = false;
+  if (refill) {
+    mediaStarting = false;
+    // PLAY LIKED away from the server: the batch it has, shuffled again.
+    if (source == PlaySource::Liked && !playQueue.empty()) { shuffleSongs(playQueue); queueIndex = 0; startQueuedTrack(0); renderDirty = true; return; }
+  }
+  if (!refill && !(screenMode == ScreenMode::Library && libraryView == LibraryView::MusicRoot)) return;
+  if (source == PlaySource::Liked && playOwnCardSongs()) return;
+  vibeNotice = failureText(library::failure());
+  renderDirty = true;
+}
+
 bool checkableList() {
   return screenMode == ScreenMode::Library && libraryView == LibraryView::Tracks && tracksFromCardList &&
          libraryCollection == library::Collection::Music && alarmSoundPick < 0 && libraryFolder.startsWith("/music/");
@@ -6136,7 +6379,23 @@ bool checkableList() {
 // over and otherwise it stops. Songs on the card come one at a time from the card (library), never a list.
 void nextMusicSong() {
   if (queueIndex < 0 || queueIndex >= static_cast<int>(playQueue.size())) return;
-  if (playQueue[queueIndex].onCard) { moveQueue(shuffleOn ? library::kRandomTrack : 1); return; }
+  if (playQueue[queueIndex].onCard) { moveQueue(shuffleOn || (vibeFromCard && playSource == PlaySource::Liked) ? library::kRandomTrack : 1); return; }
+  // Likes go to the server between two songs, while the stream's RAM is free (library::setLiked).
+  if (playSource != PlaySource::List && library::likesPending() && WiFi.status() == WL_CONNECTED) { stopMediaNow(); library::sendLikesNow(1500); }
+  // Surprise: the next new song, and a new batch after the last one.
+  if (playSource == PlaySource::Surprise) {
+    stopMediaNow();
+    if (queueIndex + 1 < static_cast<int>(playQueue.size())) { queueIndex++; startQueuedTrack(0); }
+    else { vibeRefill = true; mediaStarting = true; library::requestSurprise(); }
+    renderDirty = true; return;
+  }
+  // Liked songs go round: after the last of the batch, another batch at random (the same songs, when there
+  // are few). Without the server, the same batch shuffled again.
+  if (playSource == PlaySource::Liked && !shuffleOn && queueIndex + 1 >= static_cast<int>(playQueue.size())) {
+    stopMediaNow();
+    vibeRefill = true; mediaStarting = true; library::requestLiked(library::kVibeBatch);
+    renderDirty = true; return;
+  }
   int next = queueIndex + 1;
   if (shuffleOn && playQueue.size() > 1) { do next = static_cast<int>(esp_random() % playQueue.size()); while (next == queueIndex); }
   else if (next >= static_cast<int>(playQueue.size())) {
@@ -6248,6 +6507,11 @@ void serviceApps() {
 
 void serviceMedia() {
   serviceApps();
+  // Likes made while a song played go once nothing streams (between songs nextMusicSong sends them itself).
+  static uint32_t likesSentAt = 0;
+  if (!media::active() && !mediaStarting && library::likesPending() && WiFi.status() == WL_CONNECTED && millis() - likesSentAt > 10000) {
+    likesSentAt = millis(); library::sendLikes();
+  }
   serviceSchoolNight();
   serviceSleepTimer();
   if (radioOffWanted) {
@@ -6259,7 +6523,15 @@ void serviceMedia() {
   if (alarmSong != AlarmSong::None) { serviceAlarmSong(); if (alarmSong == AlarmSong::Starting || alarmSong == AlarmSong::Playing) return; }
   if (morningAudio != MorningAudio::None) { serviceMorningAudio(); if (morningAudio != MorningAudio::None) return; }
   const bool listHadItems = !libraryItems.empty();
-  if (library::takeItems(libraryItems)) {
+  const bool vibePending = vibeWanted != PlaySource::List || vibeRefill;
+  if (vibePending && library::status() == library::Status::Failed) vibeFailed();
+  const bool listCame = library::takeItems(libraryItems);
+  if (listCame && vibePending) takeVibeSongs();
+  else if (listCame) {
+    // The alarm sounds are on the card for the alarm, not music: MORE's card list leaves them out.
+    if (alarmSoundPick < 0 && libraryView == LibraryView::CardAlbums && libraryCollection == library::Collection::Music)
+      for (auto item = libraryItems.begin(); item != libraryItems.end(); ++item)
+        if (library::isRingtonesFolder(item->title)) { libraryItems.erase(item); break; }
     // Choosing an alarm's song: the beeps come first.
     if (alarmSoundPick >= 0 && libraryView == LibraryView::CardAlbums) {
       // Choosing an alarm's sound: the beeps, the shared ringtones, the owner's songs (named for what they
@@ -6310,11 +6582,25 @@ void serviceMedia() {
   const auto state = media::state();
   static media::State lastState = media::State::Idle;
   if (state != lastState) { lastState = state; renderDirty = true; }
+  // PLAY LIKED and SURPRISE ME go on past a song that won't play (the reason shows for 3 s), three in a
+  // row at most: a kid choosing a mood shouldn't be left on an error.
+  static uint32_t failedSince = 0;
+  static uint8_t failedInRow = 0;
+  if (state == media::State::Playing) failedInRow = 0;
+  if (state == media::State::Failed && playSource != PlaySource::List && queueCollection == library::Collection::Music && !vibeRefill) {
+    if (!failedSince) failedSince = millis() | 1;
+    else if (millis() - failedSince > 3000 && failedInRow < 3) {
+      failedSince = 0; failedInRow++;
+      if (const auto *item = nowPlayingItem()) Serial.printf("VIBE unplayable %s %s\n", item->id.c_str(), media::failure());
+      media::stop(); nextMusicSong(); return;
+    }
+  } else failedSince = 0;
   if (state == media::State::Ended && !adjacentWanted) {
     const auto *item = nowPlayingItem();
     if (item && queueCollection == library::Collection::Music) {
       media::stop();
-      if (repeatMode == Repeat::One) { startQueuedTrack(0); return; }
+      logTaste("heard", *item);
+      if (repeatMode == Repeat::One && playSource != PlaySource::Surprise) { startQueuedTrack(0); return; }
       queueEnded = item->onCard;
       nextMusicSong();
       return;
@@ -6388,7 +6674,13 @@ bool handleAppKeys(const Keyboard_Class::KeysState &keys, bool goUp, bool goDown
     return true;
   }
   if (screenMode == ScreenMode::Library) {
-    const int count = static_cast<int>(libraryItems.size());
+    const int count = libraryView == LibraryView::MusicRoot ? kVibeChoices : static_cast<int>(libraryItems.size());
+    // MUSIC: Right goes to what is playing.
+    if (libraryView == LibraryView::MusicRoot && goRight) {
+      if (media::active() && queueCollection == library::Collection::Music && nowPlayingItem()) { screenMode = ScreenMode::NowPlaying; playNextTone(); }
+      else playDeniedTone();
+      renderDirty = true; return true;
+    }
     if (goUp || goDown) librarySelectedAt = millis();
     if (goUp && count) librarySelection = (librarySelection + count - 1) % count;
     else if (goDown && count) librarySelection = (librarySelection + 1) % count;
@@ -6432,7 +6724,13 @@ bool handleAppKeys(const Keyboard_Class::KeysState &keys, bool goUp, bool goDown
     }
     playNextTone(); renderDirty = true; return true;
   }
-  if (keys.enter) {
+  const bool surprise = playSource == PlaySource::Surprise && queueCollection == library::Collection::Music;
+  if (keys.enter && surprise && queueIndex >= 0) {
+    // Surprise: Enter likes the song (again: takes it back). It goes to the kid's liked songs on the server.
+    auto &item = playQueue[queueIndex];
+    item.liked = !item.liked; library::setLiked(item.id, item.liked);
+    logTaste(item.liked ? "like" : "unlike", item);
+  } else if (keys.enter || keys.space) {
     const bool resuming = media::state() == media::State::Paused;
     media::togglePause();
     savePlace();
@@ -6444,7 +6742,8 @@ bool handleAppKeys(const Keyboard_Class::KeysState &keys, bool goUp, bool goDown
       const uint32_t position = media::positionSeconds();
       const uint32_t target = goRight ? position + kBookSkipSeconds : (position > kBookSkipSeconds ? position - kBookSkipSeconds : 0);
       stopMediaNow(); startQueuedTrack(target);
-    } else if (goRight) nextMusicSong(); else moveQueue(-1);
+    } else if (goRight) { if (const auto *item = nowPlayingItem()) logTaste("skip", *item); nextMusicSong(); }
+    else moveQueue(-1);
   } else {
     for (const auto character : keys.word) {
       if (character == 's' || character == 'S') { stopMediaNow(); goBackFromApp(); }
@@ -6466,7 +6765,7 @@ bool handleAppKeys(const Keyboard_Class::KeysState &keys, bool goUp, bool goDown
       }
       else if (tolower(character) == (frenchUi ? 'a' : 'f') && queueIndex >= 0 && queueCollection == library::Collection::Music) {
         auto &item = playQueue[queueIndex];
-        if (!item.onCard) { item.liked = !item.liked; library::setLiked(item.id, item.liked); }
+        if (!item.onCard) { item.liked = !item.liked; library::setLiked(item.id, item.liked); logTaste(item.liked ? "like" : "unlike", item); }
       }
     }
   }
@@ -6786,7 +7085,7 @@ static void loopBody() {
   if (M5Cardputer.BtnA.isPressed()) lastUserInputAt = millis();
   if (morningReload) { morningReload = false; loadMorningBrief(); renderDirty = true; }
   if (schoolDaysReload) { schoolDaysReload = false; loadSchoolDays(); renderDirty = true; }
-  serviceClockTrust(); serviceNightCheckAwake(); judgePlaceScan(); servicePlaceSave(); serviceBrightnessLog(); sampleBattery(); handleKeyboard(); serviceRemote(); serviceFoxFinding(); serviceClockApps();
+  serviceClockTrust(); serviceNightCheckAwake(); judgePlaceScan(); servicePlaceSave(); serviceBrightnessLog(); serviceTasteLog(); sampleBattery(); handleKeyboard(); serviceRemote(); serviceFoxFinding(); serviceClockApps();
   if (ringingNow() != Ringing::None && M5Cardputer.BtnA.wasClicked()) {
     if (clockapps::reached(millis(), ringKeysFrom)) dismissRinging(true);
     delay(2); return;

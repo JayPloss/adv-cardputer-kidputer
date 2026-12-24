@@ -34,6 +34,9 @@ constexpr char kHost[] = SUPACHAT_MUSIC_HOST;
 constexpr char kUser[] = SUPACHAT_MUSIC_USER;
 constexpr char kPassword[] = SUPACHAT_MUSIC_PASSWORD;
 constexpr char kBooksFolderName[] = "Books";
+// The library of songs. Since 2026-12-24 what isn't music (ringtones, talks, recordings) lives in other
+// Navidrome libraries (grimmauld-place music-kind), so only this one is ever listed as music.
+constexpr char kMusicFolderName[] = "Music Library";
 // Low enough that the server re-encodes, which is also what makes timeOffset work.
 constexpr int kMusicKbps = 96;
 constexpr int kBooksKbps = 48;
@@ -43,7 +46,7 @@ constexpr uint32_t kConnectTimeoutMs = 2000;
 constexpr uint32_t kServerRetryMs = 60000;
 constexpr size_t kCardTrackLimit = 300;
 
-enum class JobKind : uint8_t { CardAlbums, CardTracks, Adjacent, SavePlace, ClearPlace, Albums, Liked, Search, Tracks, SaveBookmark, DeleteBookmark, Like, Unlike, DeleteTrack, SetChecked };
+enum class JobKind : uint8_t { CardAlbums, CardTracks, Adjacent, SavePlace, ClearPlace, Albums, Liked, Search, Tracks, SaveBookmark, DeleteBookmark, Like, Unlike, DeleteTrack, SetChecked, Surprise };
 struct Job { JobKind kind; String text; int number; Collection collection; String extra; uint32_t generation; };
 
 SemaphoreHandle_t mutex = nullptr;
@@ -142,9 +145,58 @@ bool fetch(const String &url, JsonDocument &filter, JsonDocument &document) {
   return true;
 }
 
-void call(const String &url) {
+bool call(const String &url) {
   JsonDocument filter, document;
-  fetch(url, filter, document);
+  return fetch(url, filter, document);
+}
+
+// Likes wait here, set on the caller's task, until the main loop says the network is free (sendLikes):
+// beside a playing stream the heap is under os.h's floor, a socket can't be had, and a failed try
+// would mark the server down for a minute. The last word for each song only; kept until sent.
+struct PendingLike { String id; bool liked = false; };
+constexpr size_t kPendingLikesMax = 24;
+PendingLike pendingLikes[kPendingLikesMax];
+size_t pendingLikeCount = 0;  // under mutex
+
+// A call whose answer is only "ok" or not (star, unstar): read into a small buffer on the stack, no JSON
+// document, so it works in what RAM a stopped stream leaves.
+bool callOk(const String &url) {
+  if (!configured() || WiFi.status() != WL_CONNECTED || serverKnownDown()) return false;
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setConnectTimeout(kConnectTimeoutMs);
+  http.setTimeout(kTimeoutMs);
+  http.begin(url);
+  const int code = http.GET();
+  if (code != HTTP_CODE_OK) { Serial.printf("library: server answered %d\n", code); http.end(); return false; }
+  char reply[160] = "";
+  const size_t got = http.getStream().readBytes(reply, sizeof(reply) - 1);
+  reply[got] = 0;
+  http.end();
+  return strstr(reply, "\"status\":\"ok\"") != nullptr;
+}
+
+void runSendLikes() {
+  for (;;) {
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    if (!pendingLikeCount) { xSemaphoreGive(mutex); return; }
+    PendingLike like = std::move(pendingLikes[0]);
+    for (size_t at = 1; at < pendingLikeCount; at++) pendingLikes[at - 1] = std::move(pendingLikes[at]);
+    pendingLikeCount--;
+    xSemaphoreGive(mutex);
+    if (callOk(apiUrl(like.liked ? "star" : "unstar") + "&id=" + urlEncode(like.id))) { Serial.printf("library: %s %s sent\n", like.liked ? "like" : "unlike", like.id.c_str()); continue; }
+    // Not sent: back at the front, unless a newer word for the song came meanwhile.
+    xSemaphoreTake(mutex, portMAX_DELAY);
+    bool newer = false;
+    for (size_t at = 0; at < pendingLikeCount; at++) newer |= pendingLikes[at].id == like.id;
+    if (!newer && pendingLikeCount < kPendingLikesMax) {
+      for (size_t at = pendingLikeCount; at > 0; at--) pendingLikes[at] = std::move(pendingLikes[at - 1]);
+      pendingLikes[0] = std::move(like); pendingLikeCount++;
+    }
+    xSemaphoreGive(mutex);
+    Serial.println("library: likes not sent, kept");
+    return;
+  }
 }
 
 void lookUpFolders() {
@@ -153,11 +205,14 @@ void lookUpFolders() {
   filter["subsonic-response"]["musicFolders"]["musicFolder"][0]["id"] = true;
   filter["subsonic-response"]["musicFolders"]["musicFolder"][0]["name"] = true;
   if (!fetch(apiUrl("getMusicFolders"), filter, document)) return;
-  int music = 0, books = 0;
+  int music = 0, books = 0, first = 0;
   for (JsonObjectConst folder : document["subsonic-response"]["musicFolders"]["musicFolder"].as<JsonArrayConst>()) {
-    if (strcmp(folder["name"] | "", kBooksFolderName) == 0) books = folder["id"] | 0;
-    else if (!music) music = folder["id"] | 0;
+    const char *name = folder["name"] | "";
+    if (strcmp(name, kBooksFolderName) == 0) books = folder["id"] | 0;
+    else if (strcmp(name, kMusicFolderName) == 0) music = folder["id"] | 0;
+    else if (!first) first = folder["id"] | 0;
   }
+  if (!music) music = first;  // a server whose one library has another name
   musicFolderId = music;
   booksFolderId = books;
 }
@@ -543,13 +598,27 @@ bool runAlbums(const Job &job) {
   return true;
 }
 
-bool runLiked() {
+// The query part that keeps a list to the songs' library: liked, search and surprise never show a ringtone.
+String musicOnly() {
+  lookUpFolders();
+  return musicFolderId > 0 ? String("&musicFolderId=") + musicFolderId : String();
+}
+
+// Liked songs, all of them for MORE's list, or (number > 0) at most that many picked at random for PLAY LIKED:
+// a kid with a hundred likes would otherwise fill RAM beside the player.
+bool runLiked(int most) {
   JsonDocument filter, document;
   JsonObject song = filter["subsonic-response"]["starred2"]["song"][0].to<JsonObject>();
   song["id"] = true; song["title"] = true; song["artist"] = true; song["duration"] = true; song["starred"] = true;
-  if (!fetch(apiUrl("getStarred2"), filter, document)) return false;
+  if (!fetch(apiUrl("getStarred2") + musicOnly(), filter, document)) return false;
   std::vector<Item> items;
-  for (JsonObjectConst value : document["subsonic-response"]["starred2"]["song"].as<JsonArrayConst>()) addTrack(items, value);
+  int seen = 0;
+  for (JsonObjectConst value : document["subsonic-response"]["starred2"]["song"].as<JsonArrayConst>()) {
+    seen++;
+    if (most <= 0 || static_cast<int>(items.size()) < most) { addTrack(items, value); continue; }
+    const int slot = static_cast<int>(esp_random() % seen);  // reservoir sampling: every song as likely
+    if (slot < most) { std::vector<Item> one; addTrack(one, value); items[slot] = std::move(one[0]); }
+  }
   publish(std::move(items));
   return true;
 }
@@ -558,10 +627,27 @@ bool runSearch(const Job &job) {
   JsonDocument filter, document;
   JsonObject song = filter["subsonic-response"]["searchResult3"]["song"][0].to<JsonObject>();
   song["id"] = true; song["title"] = true; song["artist"] = true; song["duration"] = true; song["starred"] = true;
-  String url = apiUrl("search3") + "&query=" + urlEncode(job.text) + "&artistCount=0&albumCount=0&songCount=" + kPageSize + "&songOffset=" + job.number;
+  String url = apiUrl("search3") + "&query=" + urlEncode(job.text) + "&artistCount=0&albumCount=0&songCount=" + kPageSize + "&songOffset=" + job.number + musicOnly();
   if (!fetch(url, filter, document)) return false;
   std::vector<Item> items;
   for (JsonObjectConst value : document["subsonic-response"]["searchResult3"]["song"].as<JsonArrayConst>()) addTrack(items, value);
+  publish(std::move(items));
+  return true;
+}
+
+// Surprise me: songs picked at random from the songs' library, less the ones this person already likes.
+// The one place songs are chosen for the kid: a recommender (the shed's workers) can answer here later,
+// with the same list of songs back.
+bool runSurprise() {
+  JsonDocument filter, document;
+  JsonObject song = filter["subsonic-response"]["randomSongs"]["song"][0].to<JsonObject>();
+  song["id"] = true; song["title"] = true; song["artist"] = true; song["duration"] = true; song["starred"] = true;
+  if (!fetch(apiUrl("getRandomSongs") + "&size=" + kVibeBatch + musicOnly(), filter, document)) return false;
+  std::vector<Item> items;
+  for (JsonObjectConst value : document["subsonic-response"]["randomSongs"]["song"].as<JsonArrayConst>()) {
+    if (!value["starred"].isNull()) continue;
+    addTrack(items, value);
+  }
   publish(std::move(items));
   return true;
 }
@@ -615,13 +701,13 @@ void workerTask(void *) {
       case JobKind::DeleteTrack: deleteCardTrack(job.text, job.extra); break;
       case JobKind::SetChecked: writeChecked(job.text, job.extra, job.number != 0); break;
       case JobKind::Albums: ok = runAlbums(job); break;
-      case JobKind::Liked: ok = runLiked(); break;
+      case JobKind::Liked: ok = runLiked(job.number); break;
+      case JobKind::Surprise: ok = runSurprise(); break;
       case JobKind::Search: ok = runSearch(job); break;
       case JobKind::Tracks: ok = runTracks(job); break;
       case JobKind::SaveBookmark: call(apiUrl("createBookmark") + "&id=" + urlEncode(job.text) + "&position=" + job.number); break;
       case JobKind::DeleteBookmark: call(apiUrl("deleteBookmark") + "&id=" + urlEncode(job.text)); break;
-      case JobKind::Like: call(apiUrl("star") + "&id=" + urlEncode(job.text)); break;
-      case JobKind::Unlike: call(apiUrl("unstar") + "&id=" + urlEncode(job.text)); break;
+      case JobKind::Like: case JobKind::Unlike: runSendLikes(); break;
     }
     } catch (const std::bad_alloc &) {
       failureText = "OUT OF MEMORY";
@@ -1068,6 +1154,20 @@ void cardSyncText(char *text, size_t size) {
 int takeCardSyncAdded() { const int added = syncAdded; syncAdded = 0; return added; }
 
 bool isOwnSongsFolder(const String &folderName) { return kUser[0] && folderName.equalsIgnoreCase(kUser); }
+// Found on the card, not built from the login: the folder is named after the playlist ("Andrew"), and
+// only the device's FAT ignores case.
+String ownSongsFolder() {
+  String found;
+  if (!kUser[0]) return found;
+  char where[64];
+  snprintf(where, sizeof where, "%s/music", kCardMount);
+  if (DIR *dir = opendir(where)) {
+    while (const dirent *entry = readdir(dir))
+      if (entry->d_type == DT_DIR && strcasecmp(entry->d_name, kUser) == 0) { found = String("/music/") + entry->d_name; break; }
+    closedir(dir);
+  }
+  return found;
+}
 bool isRingtonesFolder(const String &folderName) { return folderName == kRingtonesPlaylist; }
 
 String takeCardSyncAddedNames() {
@@ -1104,12 +1204,44 @@ bool takeAdjacentTrack(Item &item, bool &found) {
   xSemaphoreGive(mutex);
   return ready;
 }
-void requestLiked() { enqueue({JobKind::Liked, "", 0, Collection::Music}, true); }
+void requestLiked(int most) { enqueue({JobKind::Liked, "", most, Collection::Music}, true); }
+void requestSurprise() { enqueue({JobKind::Surprise, "", 0, Collection::Music}, true); }
 void requestSearch(const String &query, int offset) { enqueue({JobKind::Search, query, offset, Collection::Music}, true); }
 void requestTracks(const String &albumId) { enqueue({JobKind::Tracks, albumId, 0, Collection::Music}, true); }
 void saveBookmark(const String &trackId, uint32_t positionMs) { enqueue({JobKind::SaveBookmark, trackId, static_cast<int>(positionMs), Collection::Books}, false); }
 void deleteBookmark(const String &trackId) { enqueue({JobKind::DeleteBookmark, trackId, 0, Collection::Books}, false); }
-void setLiked(const String &trackId, bool liked) { enqueue({liked ? JobKind::Like : JobKind::Unlike, trackId, 0, Collection::Music}, false); }
+void setLiked(const String &trackId, bool liked) {
+  if (trackId.isEmpty()) return;
+  if (!mutex) mutex = xSemaphoreCreateMutex();
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  size_t at = 0;
+  while (at < pendingLikeCount && pendingLikes[at].id != trackId) at++;
+  if (at == pendingLikeCount) {
+    if (pendingLikeCount == kPendingLikesMax) {  // full: the oldest goes
+      for (size_t from = 1; from < pendingLikeCount; from++) pendingLikes[from - 1] = std::move(pendingLikes[from]);
+      pendingLikeCount--; at = pendingLikeCount;
+    }
+    pendingLikes[at].id = trackId; pendingLikeCount++;
+  }
+  pendingLikes[at].liked = liked;
+  xSemaphoreGive(mutex);
+}
+
+bool likesPending() {
+  if (!mutex) return false;
+  xSemaphoreTake(mutex, portMAX_DELAY);
+  const bool waiting = pendingLikeCount > 0;
+  xSemaphoreGive(mutex);
+  return waiting;
+}
+
+void sendLikes() { if (taskHandle) enqueue({JobKind::Like, "", 0, Collection::Music}, false); }
+
+bool sendLikesNow(uint32_t waitMs) {
+  sendLikes();
+  for (const uint32_t started = millis(); likesPending() && millis() - started < waitMs;) vTaskDelay(pdMS_TO_TICKS(10));
+  return !likesPending();
+}
 
 void forget() { wantedGeneration = wantedGeneration + 1; if (currentStatus == Status::Loading || currentStatus == Status::Failed) currentStatus = Status::Idle; }
 

@@ -4,7 +4,7 @@ frameworks/base NOTICE), as a shared Navidrome playlist "Sonneries".
 Run on paqman: python3 -I ringtones.py
 Downloads each sound from android.googlesource.com (gitiles ?format=TEXT, base64), makes it an MP3 the
 Cardputer plays (mono, 44.1 kHz, 128 kbps, a plain ID3v2.3 tag the player reads past since v0.59), puts it in ~/Music/sonneries, copies that to
-ori-san's library (Sonneries/), rescans Navidrome and makes the playlist "Sonneries" as admin, public, so
+ori-san's Sounds library (/srv/music/sounds/Sonneries), rescans Navidrome and makes the playlist "Sonneries" as admin, public, so
 every account sees it. The Cardputers' card sync mirrors it into /music/Sonneries, where the alarm's
 sound picker lists it. Rerun: done files are kept.
 """
@@ -19,8 +19,9 @@ ALARMS = ["Argon", "Barium", "Carbon", "Cesium", "Copernicium", "Curium", "Fermi
           "Neon", "Neptunium", "Nobelium", "Osmium", "Oxygen", "Platinum", "Plutonium", "Promethium", "Scandium",
           "Analysis", "Departure", "FireDrill", "Timing"]
 CLASSIC = ["Alarm_Classic", "Alarm_Beep_01", "Alarm_Beep_02", "Alarm_Beep_03", "Alarm_Buzzer", "Alarm_Rooster_01", "Alarm_Rooster_02"]
-LIBRARY = "root@ori-san-host:/srv/music/library/Sonneries/"
-NAVIDROME = os.environ.get("NAVIDROME_URL", "http://192.168.0.235:4533")
+# Not in the Music Library: alarm sounds are not music (grimmauld-place music-kind, 2026-12-24).
+LIBRARY = "root@ori-san-host:/srv/music/sounds/Sonneries/"
+NAVIDROME = os.environ.get("NAVIDROME_URL", "http://192.168.1.114:4533")
 
 
 def fetch(path):

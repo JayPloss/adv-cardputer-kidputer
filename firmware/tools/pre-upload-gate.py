@@ -61,7 +61,8 @@ NOT_EMULATED_SCENARIOS = {
 # the network as much as the firmware, so they run as a report: a failure is printed, never blocks a flash
 # (Jay, 2026-11-25, after a dropped connection blocked Juju's). notify-reboot is one: the build's card sync
 # reaches the real server and can hold chat's one secure connection past the scenario's wait.
-REPORT_ONLY_SCENARIOS = {"stream", "card-sync", "notify-reboot"}
+# music-vibe and music-vibe-fr (v0.72) stream from it and like a song there.
+REPORT_ONLY_SCENARIOS = {"stream", "card-sync", "notify-reboot", "music-vibe", "music-vibe-fr"}
 
 
 def runtime_scenarios(runtime):

@@ -51,13 +51,25 @@ void requestAdjacentTrack(const String &folder, const String &title, int directi
 constexpr int kRandomTrack = 2;
 // True once the answer is in; found says whether there was one.
 bool takeAdjacentTrack(Item &item, bool &found);
-void requestLiked();
+// All liked songs, or at most `most` of them picked at random (PLAY LIKED).
+void requestLiked(int most = 0);
+// Songs this person hasn't liked yet, at random from the songs' library (SURPRISE ME): up to kVibeBatch.
+void requestSurprise();
+// PLAY LIKED and SURPRISE ME hold this many songs at a time, beside the player (20 left too little RAM to
+// send a like while streaming, runtime emulator music-vibe).
+constexpr int kVibeBatch = 12;
 void requestSearch(const String &query, int offset);
 // Tracks of one album, with any saved place marked in resumeMs.
 void requestTracks(const String &albumId);
 void saveBookmark(const String &trackId, uint32_t positionMs);
 void deleteBookmark(const String &trackId);
+// A like (or unlike) is kept here at once and reaches the server only when sendLikes says the network is
+// free: never beside a playing stream, whose RAM leaves no room for a socket.
 void setLiked(const String &trackId, bool liked);
+bool likesPending();
+void sendLikes();
+// Sends them and waits up to waitMs (between two songs); true when none are left.
+bool sendLikesNow(uint32_t waitMs);
 
 // A list still being fetched is no longer wanted: its answer is dropped, not shown.
 void forget();
@@ -79,6 +91,8 @@ String takeCardSyncAddedNames();
 // The card folder card sync fills with the owner's playlist ("Andrew"), and the shared alarm sounds'.
 bool isOwnSongsFolder(const String &folderName);
 bool isRingtonesFolder(const String &folderName);
+// "/music/<Owner>", where card sync keeps the owner's playlist; empty when the card has none.
+String ownSongsFolder();
 
 Status status();
 const char *failure();

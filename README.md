@@ -20,7 +20,7 @@ A multi-function pal for kids too young for a phone, on M5Stack Cardputer ADV ha
 | App (HOME label) | What it does | Code |
 |---|---|---|
 | SupaChat (`SUPACHAT`) | Family chat over ESP-NOW nearby and Wi-Fi through the Hetzner server: rooms, outbox, voice messages, walkie, fox finding, `LOCAL OFF/ON` | `firmware/src/apps/chat/`, `server/` |
-| Music (`MUSIC`) | Songs from the SD card and Navidrome, liked list, search, the owner's playlist synced to the card | `firmware/src/apps/media/` |
+| Music (`MUSIC`) | Two choices, PLAY LIKED and SURPRISE ME (Enter likes, Right skips); lists, search and the card under MORE; the owner's playlist synced to the card | `firmware/src/apps/media/` |
 | Audiobooks (`BOOKS`) | Books from the card and Navidrome, school-night stop on the children's devices | `firmware/src/apps/media/` |
 | Time (`TIMER`, `ALARM`, `STOPWATCH`, `SCREEN`) | Timer, alarm with songs, stopwatch, screen-time limit | `firmware/src/apps/time/` |
 | Remote control (`R/C`) | Drives the ACEBOTT Mecanum car ([acebott-car](https://github.com/JayPloss/acebott-car)) over ESP-NOW: finds it, arrows drive and spin, A and D slide, 1-5 speed, Space horn; leaving stops it | `firmware/src/apps/remote/` |
@@ -94,6 +94,14 @@ issues and their acceptance criteria are tracked in
 The device boots through the SupaChat splash to a HOME screen of apps, four to a page. Page 1 has SUPACHAT, MUSIC, BOOKS and R/C. Page 2 has the clock apps: TIMER, ALARM, SCREEN (screen time) and STOPWATCH. Page 3 has the settings: WI-FI, VOLUME, STATUS and LANGUAGE. Page 4 has CHARGING, LOCAL, CHANGELOG and SYSTEM. Page 5 has SCREEN, AGENDA, BRIGHT and PLACES. The arrows move between apps and on to the next page; going past the first or last page gives a bump and a falling tone. Enter or keys 1-4 open an app on the page, and key 0 opens SYSTEM. The rear button goes back one level; the top-left key does too (Fn + that key while typing).
 
 MUSIC and BOOKS stream from Navidrome on the home LAN over the Subsonic API: plain HTTP, MP3 only, decoded with libhelix on a dedicated task (`firmware/src/apps/media/media_player.cpp`, `firmware/src/apps/media/music_library.cpp`). The Cardputer ADV has no PSRAM, so all audio buffers live in internal RAM and are released when playback stops. While media plays, the walkie socket closes and chat polls once a minute. Starting a walkie recording, charging mode or ESP-NOW local mode stops playback first.
+
+**MUSIC's two choices** (v0.72, Jay 2026-12-24: "you're not really going to be looking by name"). MUSIC opens on PLAY LIKED (CHANSONS AIMÉES) and SURPRISE ME (SURPRENDS-MOI) at Font0 x2, with MORE: LISTS AND SEARCH one slim row below: the old list of ON THE CARD, ALBUMS, LIKED SONGS and SEARCH.
+- PLAY LIKED plays 12 of the kid's liked songs (the Navidrome account's stars), picked at random, then 12 more. Away from the server it plays the owner's own songs on the card, in any order, and says so.
+- SURPRISE ME plays songs the kid hasn't liked, at random from the Music Library (`getRandomSongs`), 12 at a time. Two tiles: Enter likes the song (LIKED, yellow; Enter again takes it back), Right skips it. A song that won't play is passed after 3 s.
+- A like is kept on the device and sent between two songs or once nothing streams: beside a stream the heap sits under `os.h`'s 16 K floor, so no socket can be had then (runtime emulator `music-vibe`).
+- Each like, unlike, skip and song heard to the end goes to `/supachat-music.csv` on the card (`utc_s,action,mode,song id,title - artist`), for the music workers to learn the kid's taste from later. Nothing reads it yet.
+- Room left for later: `library::requestSurprise` is the one place songs are chosen for the kid, so a recommender can answer there; a voice request would be one more `PlaySource`.
+- Only music: liked songs, search and surprise ask for the Music Library by name (`musicFolderId`), and MORE's card list leaves out the alarm sounds' folder. What isn't music on the home server (ringtones, talks, recordings) is in other Navidrome libraries since 2026-12-24 (`grimmauld-place/music-kind`).
 
 **Sleep timer** (v0.60). On the now-playing screen, T sets 15, 30, 45 or 60 minutes, then off; the time left shows beside PLAYING (SLEEP, DODO in French) and on the big clock. Over its last 30 seconds the sound fades, then playback pauses with a book's place saved. A book started or resumed from 19:00 to 05:00 gets 30 minutes on its own. The runtime emulator's `book-sleep` scenario runs it.
 
